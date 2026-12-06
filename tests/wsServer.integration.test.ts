@@ -41,13 +41,52 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
     return activeServer.start();
   }
 
-  it('serves /health telemetry', async () => {
+  it('serves /health telemetry and / service manifest with CORS', async () => {
     const info = await bootServer(true);
     const res = await fetch(`${info.baseUrl}/health`);
     expect(res.status).toBe(200);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
     const body = (await res.json()) as Record<string, unknown>;
     expect(body['status']).toBe('ok');
     expect(body['verifyTwilioSignature']).toBe(true);
+
+    const rootRes = await fetch(`${info.baseUrl}/`);
+    expect(rootRes.status).toBe(200);
+    const rootBody = (await rootRes.json()) as {
+      service: string;
+      endpoints: Record<string, string>;
+    };
+    expect(rootBody.service).toBe('voiceguard-twilio-relay');
+    expect(rootBody.endpoints['wsConversationRelay']).toContain('/ws/conversation-relay');
+  });
+
+  it('derives public wss:// TwiML WebSocket URLs from x-forwarded-host on Cloud Run proxies', async () => {
+    activeServer = createVoiceGuardServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicHostname: 'localhost:8080',
+      publicProtocol: 'wss',
+      twilioAuthToken: TEST_AUTH_TOKEN,
+      verifyTwilioSignature: true,
+    });
+    const info = await activeServer.start();
+    const proxiedUrl = 'https://voiceguard-relay.example.run.app/twiml/voice';
+    const sig = computeTwilioSignature(TEST_AUTH_TOKEN, proxiedUrl, {
+      CallSid: 'CA_PROXY_001',
+    });
+    const res = await fetch(`${info.baseUrl}/twiml/voice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'voiceguard-relay.example.run.app',
+        'X-Twilio-Signature': sig,
+      },
+      body: 'CallSid=CA_PROXY_001',
+    });
+    expect(res.status).toBe(200);
+    const xml = await res.text();
+    expect(xml).toContain('wss://voiceguard-relay.example.run.app/ws/conversation-relay');
   });
 
   it('rejects unsigned or tampered POST /twiml/voice requests with 403', async () => {

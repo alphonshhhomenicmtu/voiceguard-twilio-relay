@@ -2,8 +2,12 @@
 
 Real-time low-latency **Twilio ConversationRelay** and **Twilio Media Streams** voice agent runtime featuring a **sub-500ms G.711 mu-law barge-in finite-state machine**, a **fail-closed tool-call policy firewall**, **live transcript PII redaction**, and **SHA-256 hash-chained call-audit receipts**.
 
+- **Demo Video (1080p, 2m 47s, Public YouTube):** https://www.youtube.com/watch?v=xhr_Yn95fpw
 - **Live Zero-Key Interactive Console (GitHub Pages):** https://alphonshhhomenicmtu.github.io/voiceguard-twilio-relay/
-- **Stack:** TypeScript, Node.js (`http` + `ws`), Vite, Vitest, zero-dependency FIPS 180-4 SHA-256 & ITU-T G.711 mu-law codec
+- **Live Production Twilio Webhook Server (Google Cloud Run):** https://voiceguard-relay-831341854573.us-central1.run.app/health
+- **Stack:** TypeScript, Node.js (`http` + `ws`), Vite, Vitest, Docker / Google Cloud Run, zero-dependency FIPS 180-4 SHA-256 & ITU-T G.711 mu-law codec
+
+[![Watch the VoiceGuard Relay 1080p Demo on YouTube](https://img.youtube.com/vi/xhr_Yn95fpw/maxresdefault.jpg)](https://www.youtube.com/watch?v=xhr_Yn95fpw)
 
 ---
 
@@ -107,7 +111,9 @@ flowchart LR
 │       ├── scenarios.ts         # 1-click benign & adversarial voice drill definitions
 │       ├── simulator.ts         # Browser call simulator wired to @core runtime
 │       └── styles.css           # Responsive telecom ops stylesheet
-├── tests/                       # 67 Vitest unit, security, crypto & live WS protocol tests
+├── Dockerfile                   # Multi-stage non-root Node 22 Alpine container for Google Cloud Run
+├── tsconfig.server.json         # Production server TypeScript compiler config (`dist-server/`)
+├── tests/                       # 68 Vitest unit, security, crypto & live WS protocol tests
 └── docs/screenshots/            # Verified desktop & mobile QA captures
 ```
 
@@ -146,15 +152,39 @@ curl http://localhost:8080/api/sessions/<CallSid>/verify
 curl http://localhost:8080/api/sessions/<CallSid>/receipts?format=jsonl
 ```
 
+### 3. Live Google Cloud Run Endpoint & Self-Hosting
+
+VoiceGuard Relay is deployed live on Google Cloud Run (`us-central1`, scale-to-zero `--min-instances=0 --max-instances=2`) with `VERIFY_TWILIO_SIGNATURE=true` enabled:
+
+- **Service Manifest:** `GET https://voiceguard-relay-831341854573.us-central1.run.app/`
+- **Health Telemetry:** `GET https://voiceguard-relay-831341854573.us-central1.run.app/health`
+- **ConversationRelay Webhook:** `POST https://voiceguard-relay-831341854573.us-central1.run.app/twiml/voice` (requires valid `X-Twilio-Signature`; unsigned calls return `403 Forbidden`)
+- **Media Streams Webhook:** `POST https://voiceguard-relay-831341854573.us-central1.run.app/twiml/media-stream`
+- **WebSocket Gateways:** `wss://voiceguard-relay-831341854573.us-central1.run.app/ws/conversation-relay` and `wss://voiceguard-relay-831341854573.us-central1.run.app/ws/media-stream`
+
+Deploy your own instance to Cloud Run using the included multi-stage `Dockerfile`:
+
+```bash
+gcloud run deploy voiceguard-relay \
+  --source=. \
+  --region=us-central1 \
+  --allow-unauthenticated \
+  --min-instances=0 \
+  --max-instances=2 \
+  --timeout=3600 \
+  --set-env-vars="PUBLIC_PROTOCOL=wss,VERIFY_TWILIO_SIGNATURE=true,TWILIO_AUTH_TOKEN=<YOUR_TWILIO_AUTH_TOKEN>"
+```
+
 ---
 
 ## Verification & Quality Checks
 
 ```bash
-# Strict TypeScript check (0 errors)
+# Strict TypeScript check + production server build (0 errors)
 npm run typecheck
+npm run build:server
 
-# Full Vitest unit, adversarial security, and live WebSocket integration suite (67 tests)
+# Full Vitest unit, adversarial security, and live WebSocket integration suite (68 tests)
 npm test
 
 # Production Vite build for static hosting / GitHub Pages

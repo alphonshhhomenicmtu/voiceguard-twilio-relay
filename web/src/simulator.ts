@@ -363,7 +363,7 @@ export class VoiceGuardWebSimulator {
   getTwimlSamples(): { conversationRelayXml: string; mediaStreamXml: string } {
     return {
       conversationRelayXml: buildConversationRelayTwiml({
-        websocketUrl: 'wss://voiceguard.example.com/ws/conversation-relay',
+        websocketUrl: 'wss://voiceguard-relay-831341854573.us-central1.run.app/ws/conversation-relay',
         welcomeGreeting:
           'Hello, you have reached VoiceGuard Relay support. How can I assist you today?',
         language: 'en-US',
@@ -377,7 +377,7 @@ export class VoiceGuardWebSimulator {
         },
       }),
       mediaStreamXml: buildMediaStreamTwiml({
-        websocketUrl: 'wss://voiceguard.example.com/ws/media-stream',
+        websocketUrl: 'wss://voiceguard-relay-831341854573.us-central1.run.app/ws/media-stream',
         track: 'inbound_track',
         parameters: {
           callSid: this.session.callSid,

@@ -49,14 +49,29 @@ function reconstructHttpUrl(req: IncomingMessage, fallbackHost: string): string 
   return `${proto}://${host}${req.url ?? '/'}`;
 }
 
-function sendJsonResponse(res: ServerResponse, status: number, body: unknown): void {
+function sendJsonResponse(res: ServerResponse, status: number, body: unknown, cors = false): void {
   const payload = JSON.stringify(body, null, 2);
-  res.writeHead(status, {
+  const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
-  });
+  };
+  if (cors) {
+    headers['Access-Control-Allow-Origin'] = '*';
+  }
+  res.writeHead(status, headers);
   res.end(payload);
+}
+
+function resolvePublicWsHost(req: IncomingMessage, config: ServerRuntimeConfig): string {
+  const fwdHost = req.headers['x-forwarded-host'];
+  const reqHost = Array.isArray(fwdHost) ? fwdHost[0] : (fwdHost ?? req.headers.host);
+  const configured = config.publicHostname.trim();
+  const isDefaultLocal = !configured || configured === 'localhost:8080';
+  if (isDefaultLocal && reqHost && reqHost.trim().length > 0) {
+    return reqHost.trim();
+  }
+  return configured || (reqHost ?? `localhost:${config.port}`);
 }
 
 function sendXmlResponse(res: ServerResponse, status: number, xml: string): void {
@@ -96,15 +111,47 @@ export function createVoiceGuardServer(
       const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
       const pathname = parsedUrl.pathname;
 
+      if (method === 'GET' && pathname === '/') {
+        const wsHost = resolvePublicWsHost(req, config);
+        const httpProto = config.publicProtocol === 'wss' ? 'https' : 'http';
+        sendJsonResponse(
+          res,
+          200,
+          {
+            service: 'voiceguard-twilio-relay',
+            version: '1.0.0',
+            status: 'ok',
+            verifyTwilioSignature: config.verifyTwilioSignature,
+            endpoints: {
+              health: `${httpProto}://${wsHost}/health`,
+              twimlConversationRelay: `POST ${httpProto}://${wsHost}/twiml/voice`,
+              twimlMediaStreams: `POST ${httpProto}://${wsHost}/twiml/media-stream`,
+              wsConversationRelay: `${config.publicProtocol}://${wsHost}/ws/conversation-relay`,
+              wsMediaStreams: `${config.publicProtocol}://${wsHost}/ws/media-stream`,
+              sessions: `${httpProto}://${wsHost}/api/sessions`,
+            },
+            interactiveConsole: 'https://alphonshhhomenicmtu.github.io/voiceguard-twilio-relay/',
+            repository: 'https://github.com/alphonshhhomenicmtu/voiceguard-twilio-relay',
+          },
+          true,
+        );
+        return;
+      }
+
       if (method === 'GET' && pathname === '/health') {
-        sendJsonResponse(res, 200, {
-          status: 'ok',
-          service: 'voiceguard-twilio-relay',
-          activeSessions: sessions.size,
-          verifyTwilioSignature: config.verifyTwilioSignature,
-          bargeInBudgetMs: config.agentConfig.bargeInBudgetMs,
-          maxMonetaryAmount: config.agentConfig.maxMonetaryAmount,
-        });
+        sendJsonResponse(
+          res,
+          200,
+          {
+            status: 'ok',
+            service: 'voiceguard-twilio-relay',
+            activeSessions: sessions.size,
+            verifyTwilioSignature: config.verifyTwilioSignature,
+            bargeInBudgetMs: config.agentConfig.bargeInBudgetMs,
+            maxMonetaryAmount: config.agentConfig.maxMonetaryAmount,
+          },
+          true,
+        );
         return;
       }
 
@@ -139,7 +186,7 @@ export function createVoiceGuardServer(
           }
         }
 
-        const wsHost = config.publicHostname || (req.headers.host ?? `localhost:${config.port}`);
+        const wsHost = resolvePublicWsHost(req, config);
         const wsProto = config.publicProtocol;
         const callSidParam =
           typeof formParams?.['CallSid'] === 'string' ? formParams['CallSid'] : 'pending';
@@ -177,7 +224,7 @@ export function createVoiceGuardServer(
 
       if (method === 'GET' && pathname === '/api/sessions') {
         const summaries = Array.from(sessions.values()).map((s) => s.sessionSummary());
-        sendJsonResponse(res, 200, { count: summaries.length, sessions: summaries });
+        sendJsonResponse(res, 200, { count: summaries.length, sessions: summaries }, true);
         return;
       }
 
@@ -187,26 +234,32 @@ export function createVoiceGuardServer(
         const action = receiptsMatch[2];
         const session = sessions.get(callSid);
         if (!session) {
-          sendJsonResponse(res, 404, { error: `Session '${callSid}' not found` });
+          sendJsonResponse(res, 404, { error: `Session '${callSid}' not found` }, true);
           return;
         }
         if (action === 'verify') {
-          sendJsonResponse(res, 200, {
-            callSid,
-            headHash: session.ledger.headHash,
-            verification: session.ledger.verifyChain(),
-          });
+          sendJsonResponse(
+            res,
+            200,
+            {
+              callSid,
+              headHash: session.ledger.headHash,
+              verification: session.ledger.verifyChain(),
+            },
+            true,
+          );
           return;
         }
         if (parsedUrl.searchParams.get('format') === 'jsonl') {
           res.writeHead(200, {
             'Content-Type': 'application/x-ndjson; charset=utf-8',
             'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
           });
           res.end(session.ledger.exportJsonl());
           return;
         }
-        sendJsonResponse(res, 200, session.ledger.exportBundle());
+        sendJsonResponse(res, 200, session.ledger.exportBundle(), true);
         return;
       }
 
