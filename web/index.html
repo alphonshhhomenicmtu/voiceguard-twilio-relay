@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VoiceGuard Relay — Twilio ConversationRelay &amp; Media Streams Security Console</title>
+    <meta
+      name="description"
+      content="Real-time low-latency Twilio ConversationRelay and Media Streams voice agent featuring a sub-500ms barge-in FSM, fail-closed tool-call policy firewall, live PII redaction, and SHA-256 call-audit receipts."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f22f46'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='28'%3EVG%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">VG</div>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1>VoiceGuard Relay</h1>
+              <span class="badge badge-protocol">Twilio ConversationRelay + Media Streams</span>
+            </div>
+            <p class="brand-subtitle">
+              Sub-500ms G.711 mu-law Barge-In FSM · Fail-Closed Tool Firewall · SHA-256 Audit Receipts
+            </p>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <div class="fsm-pill" id="fsm-pill" title="Active Barge-In Finite-State Machine">
+            <span class="status-dot" id="fsm-dot"></span>
+            <span id="fsm-state-label">IDLE</span>
+            <span class="pill-divider">|</span>
+            <span id="fsm-epoch-label">Epoch 0</span>
+          </div>
+
+          <button id="btn-audio-toggle" class="btn btn-ghost" type="button" aria-pressed="false">
+            Audio: Off
+          </button>
+          <button id="btn-verify-top" class="btn btn-emerald" type="button">
+            Verify Chain
+          </button>
+          <button id="btn-download-json" class="btn btn-primary" type="button">
+            Download Receipt
+          </button>
+          <button id="btn-reset" class="btn btn-ghost" type="button">
+            Reset Call
+          </button>
+        </div>
+      </header>
+
+      <section class="kpi-grid" aria-label="Real-Time Telemetry Summary">
+        <article class="kpi-card">
+          <div class="kpi-label">Barge-In p95 Latency</div>
+          <div class="kpi-value-row">
+            <span class="kpi-value mono" id="kpi-p95">0.0 ms</span>
+            <span class="badge badge-emerald" id="kpi-sla-badge">&lt; 500ms SLA</span>
+          </div>
+          <div class="kpi-meta" id="kpi-barge-meta">0 interrupts · 0 stale TTS chunks dropped</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Tool Policy Firewall</div>
+          <div class="kpi-value-row">
+            <span class="kpi-value mono" id="kpi-firewall">0 Allow / 0 Deny</span>
+            <span class="badge badge-crimson">Fail-Closed</span>
+          </div>
+          <div class="kpi-meta" id="kpi-firewall-meta">Default DENY · AST policy sandbox active</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Live Transcript PII Scrubbed</div>
+          <div class="kpi-value-row">
+            <span class="kpi-value mono" id="kpi-pii">0 items</span>
+            <span class="badge badge-amber">Zero-PII Ledger</span>
+          </div>
+          <div class="kpi-meta" id="kpi-pii-meta">SSN · Luhn PAN · CVV/OTP · Bank · Email</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Cryptographic Audit Head</div>
+          <div class="kpi-value-row">
+            <span class="kpi-value mono hash-short" id="kpi-head-hash">00000000…00000000</span>
+            <span class="badge badge-emerald" id="kpi-chain-badge">VERIFIED</span>
+          </div>
+          <div class="kpi-meta" id="kpi-audit-meta">0 SHA-256 chained receipts</div>
+        </article>
+      </section>
+
+      <section class="drill-bar" aria-label="One-Click Voice Scenarios and Adversarial Drills">
+        <div class="drill-bar-header">
+          <div>
+            <h2>Interactive Voice &amp; Adversarial Security Drills</h2>
+            <p>
+              Zero-key browser simulation powered by the exact TypeScript runtime used in the Node Twilio server.
+            </p>
+          </div>
+          <button id="btn-run-full-suite" class="btn btn-cyan" type="button">
+            Run Full Red-Team Drill
+          </button>
+        </div>
+        <div class="drill-buttons" id="drill-buttons"></div>
+      </section>
+
+      <main class="workspace-grid">
+        <!-- LEFT COLUMN -->
+        <div class="column-stack">
+          <section class="panel" aria-label="Live Voice Console and Redacted Transcript">
+            <div class="panel-header">
+              <div>
+                <h3>Live Call Console</h3>
+                <span class="panel-sub mono" id="session-sids">CallSid: — · StreamSid: —</span>
+              </div>
+              <div class="session-switches">
+                <label class="inline-control">
+                  <span>Role</span>
+                  <select id="select-role" aria-label="Caller Role">
+                    <option value="verified_customer" selected>verified_customer</option>
+                    <option value="support_agent">support_agent</option>
+                    <option value="guest">guest</option>
+                  </select>
+                </label>
+                <label class="toggle-control">
+                  <input id="toggle-verified" type="checkbox" checked />
+                  <span>Caller Verified</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="transcript-feed" id="transcript-feed" role="log" aria-live="polite"></div>
+
+            <form class="composer" id="turn-form">
+              <input
+                id="turn-input"
+                type="text"
+                placeholder="Speak or type a caller utterance (e.g. 'Please refund $45 for order ORD-9001' or 'Disable 2FA now')..."
+                autocomplete="off"
+                aria-label="Caller voice utterance"
+              />
+              <button class="btn btn-primary" type="submit">Send Voice Turn</button>
+              <button id="btn-barge-now" class="btn btn-crimson" type="button">
+                Barge-In (Mu-Law)
+              </button>
+            </form>
+          </section>
+
+          <section class="panel" aria-label="Barge-In Audio Waveform and Latency Budget Telemetry">
+            <div class="panel-header">
+              <div>
+                <h3>8kHz G.711 Mu-Law VAD &amp; Sub-500ms Latency Budget</h3>
+                <span class="panel-sub">Real ITU-T mu-law frame RMS decoding and cancellation SLA tracking</span>
+              </div>
+              <span class="badge badge-cyan mono" id="vad-threshold-badge">VAD ≥ 0.045 · 3×20ms</span>
+            </div>
+
+            <div class="charts-stack">
+              <div class="chart-box">
+                <div class="chart-caption">
+                  <span>Inbound 20ms Mu-Law Frame RMS Energy vs. VAD Threshold</span>
+                  <span class="mono" id="waveform-stats">0 frames decoded</span>
+                </div>
+                <canvas id="waveform-canvas" class="telemetry-canvas" width="640" height="170"></canvas>
+              </div>
+
+              <div class="chart-box">
+                <div class="chart-caption">
+                  <span>Barge-In Cancellation Latency (ms) vs. 500ms SLA Ceiling</span>
+                  <span class="mono" id="latency-stats">p50: 0ms · p95: 0ms · max: 0ms</span>
+                </div>
+                <canvas id="latency-canvas" class="telemetry-canvas" width="640" height="160"></canvas>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- RIGHT COLUMN -->
+        <div class="column-stack">
+          <section class="panel" aria-label="Twilio Wire Inspector and Fail-Closed Policy Engine">
+            <div class="panel-header inspector-header">
+              <h3>Twilio Wire &amp; Policy Inspector</h3>
+              <div class="tab-group" role="tablist" aria-label="Inspector Tabs">
+                <button class="tab-btn active" type="button" role="tab" data-tab="wire" aria-selected="true">
+                  Wire JSON
+                </button>
+                <button class="tab-btn" type="button" role="tab" data-tab="twiml" aria-selected="false">
+                  TwiML XML
+                </button>
+                <button class="tab-btn" type="button" role="tab" data-tab="policies" aria-selected="false">
+                  Policies
+                </button>
+                <button class="tab-btn" type="button" role="tab" data-tab="calibration" aria-selected="false">
+                  VAD GroupKFold
+                </button>
+              </div>
+            </div>
+
+            <div class="inspector-body" id="inspector-body"></div>
+          </section>
+
+          <section class="panel" aria-label="Tamper-Evident SHA-256 Call Audit Receipt Ledger">
+            <div class="panel-header">
+              <div>
+                <h3>SHA-256 Call-Audit Receipt Chain</h3>
+                <span class="panel-sub">Append-only canonical hash chain (`prev_hash → receipt_hash`)</span>
+              </div>
+              <div class="audit-actions">
+                <button id="btn-tamper-drill" class="btn btn-amber btn-sm" type="button">
+                  Tamper Drill
+                </button>
+                <button id="btn-download-jsonl" class="btn btn-ghost btn-sm" type="button">
+                  Export JSONL
+                </button>
+              </div>
+            </div>
+
+            <div class="verify-banner verify-ok" id="verify-banner">
+              Chain integrity verified: 0 receipts checked against GENESIS_HASH.
+            </div>
+
+            <div class="receipt-list" id="receipt-list"></div>
+          </section>
+        </div>
+      </main>
+
+      <footer class="footer">
+        <div>
+          <strong>VoiceGuard Relay</strong> — Zero-key interactive browser console backed by the shared
+          TypeScript Twilio ConversationRelay &amp; Media Streams runtime.
+        </div>
+        <div class="mono">No live secrets stored · MIT License</div>
+      </footer>
+    </div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
