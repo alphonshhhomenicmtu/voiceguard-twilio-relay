@@ -1,0 +1,38 @@
+{
+  "name": "voiceguard-twilio-relay",
+  "version": "1.0.0",
+  "description": "Real-time low-latency Twilio ConversationRelay & Media Streams voice agent with sub-500ms barge-in FSM, fail-closed tool-call policy firewall, live PII redaction, and SHA-256 call-audit receipts.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:server": "tsx src/server/index.ts",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview --port 4173",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "twilio",
+    "conversation-relay",
+    "media-streams",
+    "voice-ai",
+    "barge-in",
+    "guardrails",
+    "security",
+    "audit-trail",
+    "typescript"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3",
+    "vitest": "^2.1.8"
+  }
+}
