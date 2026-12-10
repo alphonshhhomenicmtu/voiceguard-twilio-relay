@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --port 4173",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "twilio:dry-run": "node scripts/bind_and_verify_twilio.mjs --dry-run",
+    "twilio:bind": "node scripts/bind_and_verify_twilio.mjs"
   },
   "keywords": [
     "twilio",
