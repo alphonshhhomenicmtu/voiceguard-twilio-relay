@@ -14,7 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "twilio:dry-run": "node scripts/bind_and_verify_twilio.mjs --dry-run",
-    "twilio:bind": "node scripts/bind_and_verify_twilio.mjs"
+    "twilio:bind": "node scripts/bind_and_verify_twilio.mjs",
+    "stress:bench": "npm run build:server && node scripts/run_voiceguard_stress_bench.mjs --strict"
   },
   "keywords": [
     "twilio",

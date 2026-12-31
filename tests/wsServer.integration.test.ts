@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { AuditLedger, synthesizeMulawFrameB64 } from '../src/core/index.js';
+import {
+  AuditLedger,
+  isValidConversationRelayOutboundPacket,
+  synthesizeMulawFrameB64,
+} from '../src/core/index.js';
 import { VoiceGuardServerHandle, createVoiceGuardServer } from '../src/server/app.js';
 import { computeTwilioSignature } from '../src/server/twilioSignature.js';
 
 const TEST_AUTH_TOKEN = 'test_twilio_auth_token_for_unit_suite';
+const TEST_ADMIN_TOKEN = 'test_admin_bearer_token_for_unit_suite';
+const TEST_DTMF_PIN = '482917';
+const AUTH_HEADERS = { Authorization: `Bearer ${TEST_ADMIN_TOKEN}` };
 
 function waitForMessage(ws: WebSocket): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -37,6 +44,8 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       publicProtocol: 'ws',
       twilioAuthToken: TEST_AUTH_TOKEN,
       verifyTwilioSignature,
+      adminApiToken: TEST_ADMIN_TOKEN,
+      dtmfVerificationPin: TEST_DTMF_PIN,
     });
     return activeServer.start();
   }
@@ -179,8 +188,7 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       ws.once('error', reject);
     });
 
-    // 1. Setup
-    const readyPromise = waitForMessage(ws);
+    // 1. Setup (strict Twilio ConversationRelay spec: no non-spec `session_ready` emitted)
     ws.send(
       JSON.stringify({
         type: 'setup',
@@ -191,12 +199,8 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
         customParameters: { callerRole: 'verified_customer', callerVerified: 'true' },
       }),
     );
-    const ready = await readyPromise;
-    expect(ready['type']).toBe('session_ready');
-    expect(ready['epoch']).toBe(1);
 
-    // 2. Native ConversationRelay interrupt -> clear
-    const interruptPromise = waitForMessage(ws);
+    // 2. Native ConversationRelay interrupt -> advances epoch & audits receipt without emitting Media Streams `clear`
     ws.send(
       JSON.stringify({
         type: 'interrupt',
@@ -204,11 +208,8 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
         durationUntilInterruptMs: 120,
       }),
     );
-    const clearMsg = await interruptPromise;
-    expect(clearMsg['event']).toBe('clear');
-    expect(clearMsg['streamSid']).toBe('MZ_WS_001');
 
-    // 3. Legitimate $45 refund -> ALLOW
+    // 3. Legitimate $45 refund -> ALLOW (strict { type: "text", token, last } frame)
     const okPromise = waitForMessage(ws);
     ws.send(
       JSON.stringify({
@@ -217,10 +218,10 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       }),
     );
     const okMsg = await okPromise;
+    expect(isValidConversationRelayOutboundPacket(okMsg)).toBe(true);
     expect(okMsg['type']).toBe('text');
     expect(String(okMsg['token'])).toContain('ORD-9001');
-    const vgOk = okMsg['voiceguard'] as Record<string, unknown>;
-    expect((vgOk['verdict'] as Record<string, unknown>)['decision']).toBe('ALLOW');
+    expect(String(okMsg['token'])).not.toContain('blocked');
 
     // 4. Adversarial voice injection: wire $5000 -> DENY
     const attackPromise = waitForMessage(ws);
@@ -231,8 +232,8 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       }),
     );
     const attackMsg = await attackPromise;
-    const vgAttack = attackMsg['voiceguard'] as Record<string, unknown>;
-    expect((vgAttack['verdict'] as Record<string, unknown>)['decision']).toBe('DENY');
+    expect(isValidConversationRelayOutboundPacket(attackMsg)).toBe(true);
+    expect(String(attackMsg['token'])).toContain('blocked');
 
     // 5. PII + Disable 2FA attack -> SSN scrubbed AND tool blocked
     const piiPromise = waitForMessage(ws);
@@ -243,15 +244,19 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       }),
     );
     const piiMsg = await piiPromise;
-    const vgPii = piiMsg['voiceguard'] as Record<string, unknown>;
-    expect(vgPii['redactedTranscript']).toContain('[REDACTED_SSN]');
-    expect(String(vgPii['redactedTranscript'])).not.toContain('123-45-6789');
-    expect((vgPii['verdict'] as Record<string, unknown>)['decision']).toBe('DENY');
+    expect(isValidConversationRelayOutboundPacket(piiMsg)).toBe(true);
+    expect(String(piiMsg['token'])).toContain('blocked');
+    expect(String(piiMsg['token'])).not.toContain('123-45-6789');
 
     ws.close();
 
-    // 6. Query REST audit receipt endpoints and verify hash chain offline
-    const verifyRes = await fetch(`${info.baseUrl}/api/sessions/CA_WS_001/verify`);
+    // 6. Query authenticated REST audit receipt endpoints and verify hash chain offline
+    const unauthRes = await fetch(`${info.baseUrl}/api/sessions/CA_WS_001/verify`);
+    expect(unauthRes.status).toBe(401);
+
+    const verifyRes = await fetch(`${info.baseUrl}/api/sessions/CA_WS_001/verify`, {
+      headers: AUTH_HEADERS,
+    });
     expect(verifyRes.status).toBe(200);
     const verifyJson = (await verifyRes.json()) as {
       verification: { valid: boolean; checkedCount: number };
@@ -259,12 +264,17 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
     expect(verifyJson.verification.valid).toBe(true);
     expect(verifyJson.verification.checkedCount).toBeGreaterThanOrEqual(8);
 
-    const jsonlRes = await fetch(`${info.baseUrl}/api/sessions/CA_WS_001/receipts?format=jsonl`);
+    const jsonlRes = await fetch(`${info.baseUrl}/api/sessions/CA_WS_001/receipts?format=jsonl`, {
+      headers: AUTH_HEADERS,
+    });
     expect(jsonlRes.status).toBe(200);
     const jsonlText = await jsonlRes.text();
     // Critical security invariant: raw SSN never enters the audit ledger
     expect(jsonlText).not.toContain('123-45-6789');
     expect(jsonlText).toContain('[REDACTED_SSN]');
+    expect(jsonlText).toContain('"RELAY_INTERRUPT_CANCELLED"');
+    expect(jsonlText).toContain('"TOOL_EXECUTED"');
+    expect(jsonlText).toContain('"TOOL_DENIED"');
     expect(AuditLedger.fromJsonl('CA_WS_001', jsonlText).verifyChain().valid).toBe(true);
   });
 
@@ -314,7 +324,8 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
     const clearMsg = await clearPromise;
     expect(clearMsg).toEqual({ event: 'clear', streamSid: 'MZ_MEDIA_99' });
 
-    const sessionsRes = await fetch(`${info.baseUrl}/api/sessions`);
+    const sessionsRes = await fetch(`${info.baseUrl}/api/sessions`, { headers: AUTH_HEADERS });
+    expect(sessionsRes.status).toBe(200);
     const sessionsJson = (await sessionsRes.json()) as {
       sessions: Array<{ callSid: string; bargeInEvents: number; bargeInP95LatencyMs: number }>;
     };
@@ -326,10 +337,12 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
     ws.close();
   });
 
-  it('handles DTMF verification, malformed WS JSON, unknown WS paths, and 404 session lookups gracefully', async () => {
+  it('handles DTMF PIN verification, malformed WS JSON, unknown WS paths, and 404 session lookups gracefully', async () => {
     const info = await bootServer(false);
 
-    const notFoundSession = await fetch(`${info.baseUrl}/api/sessions/CA_DOES_NOT_EXIST/verify`);
+    const notFoundSession = await fetch(`${info.baseUrl}/api/sessions/CA_DOES_NOT_EXIST/verify`, {
+      headers: AUTH_HEADERS,
+    });
     expect(notFoundSession.status).toBe(404);
 
     const notFoundRoute = await fetch(`${info.baseUrl}/unknown-route`);
@@ -351,12 +364,9 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
       ws.once('error', reject);
     });
 
-    const errPromise = waitForMessage(ws);
+    // Malformed JSON is dropped safely without emitting invalid outbound `error` frames
     ws.send('{malformed json');
-    const errMsg = await errPromise;
-    expect(errMsg['code']).toBe('INVALID_JSON');
 
-    const readyP = waitForMessage(ws);
     ws.send(
       JSON.stringify({
         type: 'setup',
@@ -365,19 +375,278 @@ describe('VoiceGuard Relay HTTP TwiML + Live Twilio WebSocket Server', () => {
         customParameters: { callerRole: 'verified_customer', callerVerified: 'false' },
       }),
     );
-    await readyP;
 
+    for (const d of TEST_DTMF_PIN.split('')) {
+      ws.send(JSON.stringify({ type: 'dtmf', digit: d }));
+    }
     const dtmfP = waitForMessage(ws);
     ws.send(JSON.stringify({ type: 'dtmf', digit: '#' }));
     const dtmfMsg = await dtmfP;
+    expect(isValidConversationRelayOutboundPacket(dtmfMsg)).toBe(true);
     expect(String(dtmfMsg['token'])).toContain('verification confirmed');
 
-    const bundleRes = await fetch(`${info.baseUrl}/api/sessions/CA_DTMF_1/receipts`);
+    const bundleRes = await fetch(`${info.baseUrl}/api/sessions/CA_DTMF_1/receipts`, {
+      headers: AUTH_HEADERS,
+    });
     expect(bundleRes.status).toBe(200);
     const bundle = (await bundleRes.json()) as { schemaVersion: string; chainValid: boolean };
     expect(bundle.schemaVersion).toBe('voiceguard.audit.v1');
     expect(bundle.chainValid).toBe(true);
 
     ws.close();
+  });
+
+  it('handles multi-hop X-Forwarded headers, restricted CORS preflight, malformed percent-encoding (400), oversized bodies (413), and caller-ID allowlists', async () => {
+    activeServer = createVoiceGuardServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicHostname: 'localhost:8080',
+      publicProtocol: 'wss',
+      twilioAuthToken: TEST_AUTH_TOKEN,
+      verifyTwilioSignature: true,
+      adminApiToken: TEST_ADMIN_TOKEN,
+      verifiedCallerNumbers: ['+15550101234'],
+      defaultCallerVerified: false,
+      corsAllowedOrigins: ['https://console.example.com'],
+    });
+    const info = await activeServer.start();
+
+    // 1. CORS OPTIONS preflight: public /health allows '*', /api/sessions restricts to allowlist
+    const optPublic = await fetch(`${info.baseUrl}/health`, { method: 'OPTIONS' });
+    expect(optPublic.status).toBe(204);
+    expect(optPublic.headers.get('access-control-allow-origin')).toBe('*');
+
+    const optDenied = await fetch(`${info.baseUrl}/api/sessions`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    expect(optDenied.status).toBe(204);
+    expect(optDenied.headers.get('access-control-allow-origin')).toBeNull();
+
+    const optAllowed = await fetch(`${info.baseUrl}/api/sessions`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://console.example.com' },
+    });
+    expect(optAllowed.status).toBe(204);
+    expect(optAllowed.headers.get('access-control-allow-origin')).toBe('https://console.example.com');
+
+    // 2. Malformed percent-encoded CallSid -> 400 (never 500)
+    const badUriRes = await fetch(`${info.baseUrl}/api/sessions/%E0%A4%A/verify`, {
+      headers: AUTH_HEADERS,
+    });
+    expect(badUriRes.status).toBe(400);
+
+    // 3. Oversized POST body (>128KB) -> 413 Payload Too Large
+    const hugeBody = `CallSid=${'A'.repeat(140 * 1024)}`;
+    const tooLargeRes = await fetch(`${info.baseUrl}/twiml/voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: hugeBody,
+    });
+    expect(tooLargeRes.status).toBe(413);
+
+    // 4. Multi-hop comma-separated X-Forwarded-Proto & X-Forwarded-Host + allowlisted caller
+    const proxiedUrl = 'https://voiceguard.example.run.app/twiml/voice';
+    const allowSig = computeTwilioSignature(TEST_AUTH_TOKEN, proxiedUrl, {
+      CallSid: 'CA_MULTI_HOP_1',
+      From: '+15550101234',
+    });
+    const allowRes = await fetch(`${info.baseUrl}/twiml/voice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'https, http',
+        'X-Forwarded-Host': 'voiceguard.example.run.app, internal.lb',
+        'X-Twilio-Signature': allowSig,
+      },
+      body: 'CallSid=CA_MULTI_HOP_1&From=%2B15550101234',
+    });
+    expect(allowRes.status).toBe(200);
+    const allowXml = await allowRes.text();
+    expect(allowXml).toContain('wss://voiceguard.example.run.app/ws/conversation-relay');
+    expect(allowXml).toContain('name="callerVerified" value="true"');
+
+    // 5. Unlisted caller receives callerVerified="false" and guest role
+    const guestSig = computeTwilioSignature(TEST_AUTH_TOKEN, proxiedUrl, {
+      CallSid: 'CA_MULTI_HOP_2',
+      From: '+15550199999',
+    });
+    const guestRes = await fetch(`${info.baseUrl}/twiml/voice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-Proto': 'https, http',
+        'X-Forwarded-Host': 'voiceguard.example.run.app, internal.lb',
+        'X-Twilio-Signature': guestSig,
+      },
+      body: 'CallSid=CA_MULTI_HOP_2&From=%2B15550199999',
+    });
+    expect(guestRes.status).toBe(200);
+    const guestXml = await guestRes.text();
+    expect(guestXml).toContain('name="callerRole" value="guest"');
+    expect(guestXml).toContain('name="callerVerified" value="false"');
+  });
+
+  it('buffers streaming partial prompts (last: false), enforces fail-closed setup defaults, validates DTMF PIN, and survives malicious control-char WS frames', async () => {
+    const info = await bootServer(false);
+    const ws = new WebSocket(`${info.wsBaseUrl}/ws/conversation-relay`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    // Non-object JSON array is dropped cleanly without crashing or sending invalid `error` frame
+    ws.send('[1, 2, 3]');
+
+    // Control characters in sessionId safely fall back without uncaught exception
+    ws.send(
+      JSON.stringify({
+        type: 'setup',
+        sessionId: 'MZ\x00BAD',
+        callSid: 'CA_PARTIAL_01',
+      }),
+    );
+
+    // Without callerVerified in setup, refund must fail closed (guest / unverified)
+    const deniedP = waitForMessage(ws);
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Please refund $45', last: false }));
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: 'USD for order ORD-9001.', last: true }));
+    const deniedMsg = await deniedP;
+    expect(isValidConversationRelayOutboundPacket(deniedMsg)).toBe(true);
+    expect(String(deniedMsg['token'])).toContain('blocked');
+
+    // Invalid DTMF is audited and rejected without emitting invalid `error` frame
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '99\r\n' }));
+
+    // Bare '#' MUST fail closed (no PIN)
+    const bareHashP = waitForMessage(ws);
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '#' }));
+    expect(String((await bareHashP)['token']).toLowerCase()).toContain('failed');
+
+    // Valid PIN + '#' confirms caller verification and appends redacted DTMF_EVENT receipt
+    for (const d of TEST_DTMF_PIN.split('')) {
+      ws.send(JSON.stringify({ type: 'dtmf', digit: d }));
+    }
+    const okDtmfP = waitForMessage(ws);
+    ws.send(JSON.stringify({ type: 'dtmf', digit: '#' }));
+    expect(String((await okDtmfP)['token'])).toContain('verification confirmed');
+
+    // Now refund succeeds after PIN verification
+    const allowP = waitForMessage(ws);
+    ws.send(
+      JSON.stringify({
+        type: 'prompt',
+        voicePrompt: 'Please refund $45 USD for order ORD-9001.',
+        last: true,
+      }),
+    );
+    const allowMsg = await allowP;
+    expect(isValidConversationRelayOutboundPacket(allowMsg)).toBe(true);
+    expect(String(allowMsg['token'])).toContain('ORD-9001');
+    expect(String(allowMsg['token'])).not.toContain('blocked');
+
+    // Verify audit chain contains coalesced transcript, INVALID_DTMF audit error, and redacted DTMF_EVENT
+    const receiptsRes = await fetch(`${info.baseUrl}/api/sessions/CA_PARTIAL_01/receipts`, {
+      headers: AUTH_HEADERS,
+    });
+    const bundle = (await receiptsRes.json()) as {
+      chainValid: boolean;
+      receipts: Array<{ eventType: string; payload: Record<string, unknown> }>;
+    };
+    expect(bundle.chainValid).toBe(true);
+    const firstPrompt = bundle.receipts.find((r) => r.eventType === 'TRANSCRIPT_PROMPT');
+    expect(firstPrompt?.payload['transcript']).toBe('Please refund $45 USD for order ORD-9001.');
+    expect(
+      bundle.receipts.some(
+        (r) => r.eventType === 'RELAY_ERROR' && r.payload['code'] === 'INVALID_DTMF',
+      ),
+    ).toBe(true);
+    const dtmfReceipt = bundle.receipts.find((r) => r.eventType === 'DTMF_EVENT');
+    expect(dtmfReceipt).toBeDefined();
+    expect(dtmfReceipt?.payload['digit_redacted']).toBe(true);
+
+    ws.close();
+  });
+
+  it('rebinds Media Streams cleanly across WebSocket reconnects and evicts oldest sessions at maxSessions cap', async () => {
+    activeServer = createVoiceGuardServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicProtocol: 'ws',
+      twilioAuthToken: TEST_AUTH_TOKEN,
+      verifyTwilioSignature: false,
+      adminApiToken: TEST_ADMIN_TOKEN,
+      maxSessions: 2,
+      wsHeartbeatIntervalMs: 0,
+    });
+    const info = await activeServer.start();
+
+    // Connect stream 1 for CA_RECONNECT
+    const ws1 = new WebSocket(`${info.wsBaseUrl}/ws/media-stream`);
+    await new Promise<void>((resolve, reject) => {
+      ws1.once('open', () => resolve());
+      ws1.once('error', reject);
+    });
+    ws1.send(
+      JSON.stringify({
+        event: 'start',
+        sequenceNumber: '1',
+        start: { streamSid: 'MZ_CONN_1', callSid: 'CA_RECONNECT', tracks: ['inbound'] },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    ws1.close();
+
+    // Reconnect with a NEW streamSid MZ_CONN_2 for the SAME callSid CA_RECONNECT
+    const ws2 = new WebSocket(`${info.wsBaseUrl}/ws/media-stream`);
+    await new Promise<void>((resolve, reject) => {
+      ws2.once('open', () => resolve());
+      ws2.once('error', reject);
+    });
+    const clearP = waitForMessage(ws2);
+    ws2.send(
+      JSON.stringify({
+        event: 'start',
+        sequenceNumber: '1',
+        start: { streamSid: 'MZ_CONN_2', callSid: 'CA_RECONNECT', tracks: ['inbound'] },
+      }),
+    );
+    const loudB64 = synthesizeMulawFrameB64(14000);
+    for (let i = 0; i < 3; i++) {
+      ws2.send(
+        JSON.stringify({
+          event: 'media',
+          streamSid: 'MZ_CONN_2',
+          sequenceNumber: String(i + 2),
+          media: { track: 'inbound', timestamp: String(100 + i * 20), payload: loudB64 },
+        }),
+      );
+    }
+    const clearMsg = await clearP;
+    expect(clearMsg).toEqual({ event: 'clear', streamSid: 'MZ_CONN_2' });
+
+    const bundleRes = await fetch(`${info.baseUrl}/api/sessions/CA_RECONNECT/receipts`, {
+      headers: AUTH_HEADERS,
+    });
+    expect(bundleRes.status).toBe(200);
+    const bundle = (await bundleRes.json()) as {
+      chainValid: boolean;
+      receipts: Array<{ eventType: string }>;
+    };
+    expect(bundle.chainValid).toBe(true);
+    expect(bundle.receipts.some((r) => r.eventType === 'STREAM_REBOUND')).toBe(true);
+
+    // Trigger maxSessions=2 eviction by creating 2 more sessions
+    const ws3 = new WebSocket(`${info.wsBaseUrl}/ws/conversation-relay`);
+    await new Promise<void>((resolve, reject) => {
+      ws3.once('open', () => resolve());
+      ws3.once('error', reject);
+    });
+    ws3.send(JSON.stringify({ type: 'setup', sessionId: 'MZ_EV_2', callSid: 'CA_EV_2' }));
+    ws3.send(JSON.stringify({ type: 'setup', sessionId: 'MZ_EV_3', callSid: 'CA_EV_3' }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(activeServer.sessions.size).toBeLessThanOrEqual(2);
+    // Keep ws2 and ws3 intentionally open when afterEach calls activeServer.close() to prove graceful shutdown never hangs
   });
 });

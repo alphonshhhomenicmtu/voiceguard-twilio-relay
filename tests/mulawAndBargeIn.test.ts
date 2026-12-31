@@ -265,4 +265,84 @@ describe('FIPS 180-4 SHA-256, G.711 mu-law codec, and Sub-500ms Barge-In FSM', (
     expect(ctrl.finishAgentResponse(epoch)).toBe(true);
     expect(ctrl.state).toBe('IDLE');
   });
+
+  it('drops duplicate and out-of-order Media Streams frames so jitter cannot false-trigger barge-in', () => {
+    const ctrl = new BargeInController(
+      'CA1009',
+      'MZ1009',
+      createAgentConfig({ vadEnergyThreshold: 0.05, vadConsecutiveFrames: 3 }),
+    );
+    ctrl.startAgentResponse('turn_1');
+    const loud = synthesizeMulawFrameB64(14000);
+
+    // Send seq 10 three times and an older seq 9 -> only 1 unique monotonic frame accepted
+    for (const seq of [10, 10, 10, 9]) {
+      const res = ctrl.ingestMediaFrame(
+        createMediaFrameEvent({ streamSid: 'MZ1009', sequenceNumber: seq, timestampMs: seq * 20, payloadB64: loud }),
+        5,
+      );
+      expect(res.clearCommand).toBeNull();
+    }
+    expect(ctrl.droppedOutOfOrderFrames).toBe(3);
+    expect(ctrl.state).toBe('AGENT_SPEAKING');
+
+    // Sending 2 more strictly increasing frames completes the 3-frame window
+    expect(
+      ctrl.ingestMediaFrame(
+        createMediaFrameEvent({ streamSid: 'MZ1009', sequenceNumber: 11, timestampMs: 220, payloadB64: loud }),
+        5,
+      ).clearCommand,
+    ).toBeNull();
+    const trigger = ctrl.ingestMediaFrame(
+      createMediaFrameEvent({ streamSid: 'MZ1009', sequenceNumber: 12, timestampMs: 240, payloadB64: loud }),
+      5,
+    );
+    expect(trigger.clearCommand).not.toBeNull();
+    expect(ctrl.state).toBe('CANCELLED');
+  });
+
+  it('rebinds streamSid cleanly on reconnect, fences pre-disconnect TTS, and allows fresh barge-in', () => {
+    const ctrl = new BargeInController(
+      'CA1010',
+      'MZ_OLD',
+      createAgentConfig({ vadEnergyThreshold: 0.05, vadConsecutiveFrames: 2 }),
+    );
+    const epoch1 = ctrl.startAgentResponse('turn_1');
+    const loud = synthesizeMulawFrameB64(14000);
+    ctrl.ingestMediaFrame(
+      createMediaFrameEvent({ streamSid: 'MZ_OLD', sequenceNumber: 5, timestampMs: 100, payloadB64: loud }),
+    );
+
+    const rebound = ctrl.rebindStream('MZ_NEW');
+    expect(rebound.previousStreamSid).toBe('MZ_OLD');
+    expect(rebound.streamSid).toBe('MZ_NEW');
+    expect(rebound.epoch).toBe(epoch1 + 1);
+    expect(ctrl.state).toBe('CANCELLED');
+
+    // Old stream TTS chunk must be dropped
+    expect(
+      ctrl.canEmitTTSChunk(
+        createOutboundTTSChunk({
+          streamSid: 'MZ_OLD',
+          turnId: 'turn_1',
+          epoch: epoch1,
+          sequenceNumber: 1,
+          textDelta: 'stale',
+        }),
+      ),
+    ).toBe(false);
+
+    // Start speaking on rebound stream and confirm sequence numbering resets cleanly from 1
+    ctrl.startAgentResponse('turn_2');
+    expect(
+      ctrl.ingestMediaFrame(
+        createMediaFrameEvent({ streamSid: 'MZ_NEW', sequenceNumber: 1, timestampMs: 20, payloadB64: loud }),
+      ).clearCommand,
+    ).toBeNull();
+    const res = ctrl.ingestMediaFrame(
+      createMediaFrameEvent({ streamSid: 'MZ_NEW', sequenceNumber: 2, timestampMs: 40, payloadB64: loud }),
+      8,
+    );
+    expect(res.clearCommand?.streamSid).toBe('MZ_NEW');
+  });
 });

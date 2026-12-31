@@ -99,6 +99,64 @@ export function parseFormEncodedBody(rawBody: string): Record<string, string | s
 }
 
 /**
+ * Extract the leftmost non-empty token from an X-Forwarded-* header, handling both
+ * string[] multi-headers and comma-separated multi-proxy chains (e.g. "https, http"),
+ * while stripping any CR/LF characters.
+ */
+export function extractFirstForwardedHeader(
+  header: string | string[] | undefined,
+): string | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const first = raw.split(',')[0]?.replace(/[\r\n]/g, '').trim();
+  return first && first.length > 0 ? first : undefined;
+}
+
+function matchesSignatureAcrossUrlVariants(
+  authToken: string,
+  rawUrl: string,
+  parsedUrl: URL,
+  signatureHeader: string,
+  paramsToSign?: TwilioFormParams,
+): boolean {
+  const expectedSig = computeTwilioSignature(authToken, rawUrl, paramsToSign);
+  if (timingSafeEqualStrings(expectedSig, signatureHeader)) {
+    return true;
+  }
+
+  // Twilio may normalize or include default ports (:443/:80) when signing proxied URLs.
+  // Note: WHATWG URL automatically strips default ports in parsedUrl.toString().
+  const normalizedUrl = parsedUrl.toString();
+  if (normalizedUrl !== rawUrl) {
+    const altSig = computeTwilioSignature(authToken, normalizedUrl, paramsToSign);
+    if (timingSafeEqualStrings(altSig, signatureHeader)) {
+      return true;
+    }
+  }
+
+  // Also test explicit default port variant if input omitted it (mirrors Twilio official SDK)
+  if (!parsedUrl.port) {
+    const defaultPort =
+      parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'wss:'
+        ? '443'
+        : parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'ws:'
+          ? '80'
+          : '';
+    if (defaultPort) {
+      const explicitPortUrl = `${parsedUrl.protocol}//${parsedUrl.hostname}:${defaultPort}${parsedUrl.pathname}${parsedUrl.search}`;
+      const portSig = computeTwilioSignature(authToken, explicitPortUrl, paramsToSign);
+      if (timingSafeEqualStrings(portSig, signatureHeader)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
  * Verify an inbound Twilio webhook or WebSocket upgrade request using strict
  * timing-safe HMAC-SHA1 comparison. Fails closed on missing token, missing header,
  * bodySHA256 mismatch, or signature mismatch.
@@ -108,6 +166,15 @@ export function verifyTwilioRequestSignature(
 ): VerifyTwilioSignatureResult {
   if (!input.authToken || input.authToken.trim().length === 0) {
     return { valid: false, reason: 'MISSING_AUTH_TOKEN' };
+  }
+
+  if (Array.isArray(input.signatureHeader)) {
+    if (input.signatureHeader.length === 0) {
+      return { valid: false, reason: 'MISSING_SIGNATURE_HEADER' };
+    }
+    if (input.signatureHeader.length > 1) {
+      return { valid: false, reason: 'DUPLICATE_SIGNATURE_HEADER' };
+    }
   }
 
   const header = Array.isArray(input.signatureHeader)
@@ -124,6 +191,7 @@ export function verifyTwilioRequestSignature(
     return { valid: false, reason: 'INVALID_REQUEST_URL' };
   }
 
+  const cleanSig = header.trim();
   const bodyShaParam = parsedUrl.searchParams.get('bodySHA256');
   const isFormUrlEncoded =
     input.contentType?.toLowerCase().includes('application/x-www-form-urlencoded') ??
@@ -134,8 +202,7 @@ export function verifyTwilioRequestSignature(
     if (!timingSafeEqualStrings(computedBodyHash, bodyShaParam.toLowerCase())) {
       return { valid: false, reason: 'BODY_SHA256_MISMATCH' };
     }
-    const expectedSig = computeTwilioSignature(input.authToken, input.url);
-    return timingSafeEqualStrings(expectedSig, header.trim())
+    return matchesSignatureAcrossUrlVariants(input.authToken, input.url, parsedUrl, cleanSig)
       ? { valid: true, reason: 'OK' }
       : { valid: false, reason: 'SIGNATURE_MISMATCH' };
   }
@@ -144,37 +211,13 @@ export function verifyTwilioRequestSignature(
     ? input.formParams ?? (input.rawBody ? parseFormEncodedBody(input.rawBody) : undefined)
     : undefined;
 
-  const expectedSig = computeTwilioSignature(input.authToken, input.url, paramsToSign);
-  if (timingSafeEqualStrings(expectedSig, header.trim())) {
-    return { valid: true, reason: 'OK' };
-  }
-
-  // Twilio may normalize or include default ports (:443/:80) when signing proxied URLs.
-  // Note: WHATWG URL automatically strips default ports in parsedUrl.toString().
-  const normalizedUrl = parsedUrl.toString();
-  if (normalizedUrl !== input.url) {
-    const altSig = computeTwilioSignature(input.authToken, normalizedUrl, paramsToSign);
-    if (timingSafeEqualStrings(altSig, header.trim())) {
-      return { valid: true, reason: 'OK' };
-    }
-  }
-
-  // Also test explicit default port variant if input omitted it (mirrors Twilio official SDK)
-  if (!parsedUrl.port) {
-    const defaultPort =
-      parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'wss:'
-        ? '443'
-        : parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'ws:'
-          ? '80'
-          : '';
-    if (defaultPort) {
-      const explicitPortUrl = `${parsedUrl.protocol}//${parsedUrl.hostname}:${defaultPort}${parsedUrl.pathname}${parsedUrl.search}`;
-      const portSig = computeTwilioSignature(input.authToken, explicitPortUrl, paramsToSign);
-      if (timingSafeEqualStrings(portSig, header.trim())) {
-        return { valid: true, reason: 'OK' };
-      }
-    }
-  }
-
-  return { valid: false, reason: 'SIGNATURE_MISMATCH' };
+  return matchesSignatureAcrossUrlVariants(
+    input.authToken,
+    input.url,
+    parsedUrl,
+    cleanSig,
+    paramsToSign,
+  )
+    ? { valid: true, reason: 'OK' }
+    : { valid: false, reason: 'SIGNATURE_MISMATCH' };
 }

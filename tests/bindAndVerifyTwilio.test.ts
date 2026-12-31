@@ -17,6 +17,7 @@ import { computeFrameRms, decodeMulawToPcm16 } from '../src/core/mulaw.js';
 
 const UNIT_ACCOUNT_SID = 'AC_UNIT_TEST_SYNTHETIC_SID';
 const UNIT_AUTH_TOKEN = 'unit_test_synthetic_twilio_token_value';
+const UNIT_ADMIN_TOKEN = 'unit_test_synthetic_admin_bearer_token';
 const UNIT_PHONE = '+15550100199';
 
 describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verifier)', () => {
@@ -199,6 +200,7 @@ describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verif
       host: '127.0.0.1',
       publicProtocol: 'ws',
       twilioAuthToken: UNIT_AUTH_TOKEN,
+      adminApiToken: UNIT_ADMIN_TOKEN,
       verifyTwilioSignature: true,
     });
     const info = await activeServer.start();
@@ -209,6 +211,7 @@ describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verif
       env: {
         TWILIO_ACCOUNT_SID: UNIT_ACCOUNT_SID,
         TWILIO_AUTH_TOKEN: UNIT_AUTH_TOKEN,
+        ADMIN_API_TOKEN: UNIT_ADMIN_TOKEN,
         TWILIO_PHONE_NUMBER: UNIT_PHONE,
       },
     });
@@ -222,10 +225,13 @@ describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verif
     expect(receipt.checks['webhookBinding']['mutatedRemoteAccount']).toBe(false);
     expect(receipt.checks['signedVoiceTwiml']['httpStatus']).toBe(200);
     expect(receipt.checks['signedMediaTwiml']['httpStatus']).toBe(200);
+    expect(receipt.checks['conversationRelayHandshake']['protocolCompliant']).toBe(true);
     expect(receipt.checks['conversationRelayHandshake']['benignDecision']).toBe('ALLOW');
     expect(receipt.checks['conversationRelayHandshake']['adversarialDecision']).toBe('DENY');
+    expect(receipt.checks['conversationRelayHandshake']['interruptAudited']).toBe(true);
     expect(receipt.checks['mediaStreamsHandshake']['clearReceived']).toBe(true);
     expect(receipt.checks['auditLedgerVerification']['valid']).toBe(true);
+    expect(receipt.checks['auditLedgerVerification']['zeroRawPiiVerified']).toBe(true);
     expect(Number(receipt.checks['auditLedgerVerification']['checkedCount'])).toBeGreaterThanOrEqual(4);
     expect(receipt.receiptSha256).toMatch(/^[a-f0-9]{64}$/);
 
@@ -233,6 +239,7 @@ describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verif
     const raw = JSON.stringify(receipt);
     expect(raw).not.toContain(UNIT_AUTH_TOKEN);
     expect(raw).not.toContain(UNIT_ACCOUNT_SID);
+    expect(raw).not.toContain(UNIT_ADMIN_TOKEN);
   });
 
   it('runs zero-credential offline --dry-run loopback mode and parses CLI flags cleanly', async () => {
@@ -241,14 +248,20 @@ describe('scripts/bind_and_verify_twilio.mjs (Twilio Live-Bind & E2E Smoke Verif
     expect(parsed.urlOverride).toBe('https://example.run.app');
     expect(parsed.receiptOut).toBe('tmp/out.json');
     expect(() => parseCliArgs(['--bogus-flag'])).toThrow(/Unknown CLI argument/);
+    expect(() => parseCliArgs(['--url'])).toThrow(/Missing value for --url/);
+    expect(() => parseCliArgs(['--url', '--dry-run'])).toThrow(/Missing value for --url/);
+    expect(() => parseCliArgs(['--receipt-out'])).toThrow(/Missing value for --receipt-out/);
 
     const receipt = await runBindAndVerify({ dryRun: true, env: {} });
     expect(receipt.verdict).toBe('PASS');
     expect(receipt.mode).toBe('dry-run');
     expect(receipt.checks['preflight']['failClosedVerified']).toBe(true);
+    expect(receipt.checks['conversationRelayHandshake']['protocolCompliant']).toBe(true);
     expect(receipt.checks['conversationRelayHandshake']['benignDecision']).toBe('ALLOW');
     expect(receipt.checks['conversationRelayHandshake']['adversarialDecision']).toBe('DENY');
+    expect(receipt.checks['conversationRelayHandshake']['interruptAudited']).toBe(true);
     expect(receipt.checks['mediaStreamsHandshake']['clearReceived']).toBe(true);
     expect(receipt.checks['auditLedgerVerification']['valid']).toBe(true);
+    expect(receipt.checks['auditLedgerVerification']['zeroRawPiiVerified']).toBe(true);
   });
 });

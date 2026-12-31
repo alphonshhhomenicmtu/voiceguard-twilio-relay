@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeBodySha256Hex,
   computeTwilioSignature,
+  extractFirstForwardedHeader,
   parseFormEncodedBody,
   timingSafeEqualStrings,
   verifyTwilioRequestSignature,
@@ -143,5 +144,27 @@ describe('Twilio X-Twilio-Signature HMAC-SHA1 validator', () => {
     expect(timingSafeEqualStrings('abc123', 'abc124')).toBe(false);
     expect(timingSafeEqualStrings('short', 'much-longer-string')).toBe(false);
     expect(timingSafeEqualStrings('', 'nonempty')).toBe(false);
+  });
+
+  it('normalizes default :443 port for bodySHA256 JSON webhooks and parses multi-hop X-Forwarded headers', () => {
+    const rawBody = JSON.stringify({ event: 'status', callSid: 'CA_JSON_443' });
+    const bodyHash = computeBodySha256Hex(rawBody);
+    const sigNoPort = computeTwilioSignature(
+      'json_secret',
+      `https://relay.example.com/webhook?bodySHA256=${bodyHash}`,
+    );
+    const res = verifyTwilioRequestSignature({
+      authToken: 'json_secret',
+      signatureHeader: sigNoPort,
+      url: `https://relay.example.com:443/webhook?bodySHA256=${bodyHash}`,
+      rawBody,
+      contentType: 'application/json',
+    });
+    expect(res).toEqual({ valid: true, reason: 'OK' });
+
+    expect(extractFirstForwardedHeader('https, http')).toBe('https');
+    expect(extractFirstForwardedHeader(['relay.run.app, proxy.internal', 'ignored'])).toBe('relay.run.app');
+    expect(extractFirstForwardedHeader('  https\r\n, http ')).toBe('https');
+    expect(extractFirstForwardedHeader(undefined)).toBeUndefined();
   });
 });

@@ -39,29 +39,39 @@ export interface BargeInIngestResult {
   readonly rms: number;
 }
 
+const MAX_RETAINED_BARGE_EVENTS = 1000;
+
 /**
  * Real-time sub-500ms barge-in detector and monotonic epoch fencer for
  * Twilio Media Streams (8kHz G.711 mu-law) and Twilio ConversationRelay.
  */
 export class BargeInController {
   readonly callSid: string;
-  readonly streamSid: string;
+  private _streamSid: string;
   readonly config: AgentConfig;
 
   private _state: BargeInState = 'IDLE';
   private _generationEpoch = 0;
   private _activeTurnId: string | null = null;
   private _consecutiveSpeechFrames = 0;
+  private _lastInboundSeq = -1;
+  private _droppedOutOfOrderFrames = 0;
   private _droppedStaleChunks = 0;
   private _malformedMediaFrames = 0;
   private _ignoredDuplicateInterrupts = 0;
+  private _totalEventsCount = 0;
+  private _withinBudgetEventsCount = 0;
   private readonly _events: BargeInEvent[] = [];
   private readonly _frameTelemetry: MediaFrameTelemetry[] = [];
 
   constructor(callSid: string, streamSid: string, config: AgentConfig) {
     this.callSid = validateExactId(callSid, 'callSid');
-    this.streamSid = validateExactId(streamSid, 'streamSid');
+    this._streamSid = validateExactId(streamSid, 'streamSid');
     this.config = config;
+  }
+
+  get streamSid(): string {
+    return this._streamSid;
   }
 
   get state(): BargeInState {
@@ -84,6 +94,10 @@ export class BargeInController {
     return this._droppedStaleChunks;
   }
 
+  get droppedOutOfOrderFrames(): number {
+    return this._droppedOutOfOrderFrames;
+  }
+
   get malformedMediaFrames(): number {
     return this._malformedMediaFrames;
   }
@@ -92,12 +106,39 @@ export class BargeInController {
     return this._ignoredDuplicateInterrupts;
   }
 
+  get totalEventsCount(): number {
+    return this._totalEventsCount;
+  }
+
   get events(): readonly BargeInEvent[] {
     return [...this._events];
   }
 
   get frameTelemetry(): readonly MediaFrameTelemetry[] {
     return [...this._frameTelemetry];
+  }
+
+  /**
+   * Rebind the controller to a new Twilio StreamSid or ConversationRelay sessionId
+   * after a WebSocket reconnect while preserving monotonic epoch fencing.
+   */
+  rebindStream(newStreamSid: string): { previousStreamSid: string; streamSid: string; epoch: number } {
+    const cleanStreamSid = validateExactId(newStreamSid, 'streamSid');
+    const previousStreamSid = this._streamSid;
+    this._streamSid = cleanStreamSid;
+    this._consecutiveSpeechFrames = 0;
+    this._lastInboundSeq = -1;
+    if (this._state === 'AGENT_SPEAKING') {
+      // Advance epoch on reconnect while speaking so pre-disconnect TTS audio cannot bleed across streams.
+      this._generationEpoch += 1;
+      this._state = 'CANCELLED';
+      this._activeTurnId = null;
+    }
+    return {
+      previousStreamSid,
+      streamSid: this._streamSid,
+      epoch: this._generationEpoch,
+    };
   }
 
   /**
@@ -135,9 +176,15 @@ export class BargeInController {
       throw new RangeError('cancelDispatchMs must be non-negative');
     }
 
-    if (frame.streamSid !== this.streamSid || frame.track !== 'inbound') {
+    if (frame.streamSid !== this._streamSid || frame.track !== 'inbound') {
       return { clearCommand: null, event: null, rms: 0 };
     }
+
+    if (frame.sequenceNumber <= this._lastInboundSeq) {
+      this._droppedOutOfOrderFrames += 1;
+      return { clearCommand: null, event: null, rms: 0 };
+    }
+    this._lastInboundSeq = frame.sequenceNumber;
 
     if (typeof frame.payloadB64 !== 'string' || frame.payloadB64.length === 0) {
       this._consecutiveSpeechFrames = 0;
@@ -232,7 +279,7 @@ export class BargeInController {
   canEmitTTSChunk(chunk: OutboundTTSChunk): boolean {
     if (
       this._state === 'AGENT_SPEAKING' &&
-      chunk.streamSid === this.streamSid &&
+      chunk.streamSid === this._streamSid &&
       chunk.epoch === this._generationEpoch
     ) {
       return true;
@@ -249,6 +296,10 @@ export class BargeInController {
     return this._percentileLatency(0.95);
   }
 
+  p99LatencyMs(): number {
+    return this._percentileLatency(0.99);
+  }
+
   maxLatencyMs(): number {
     if (this._events.length === 0) {
       return 0;
@@ -257,11 +308,10 @@ export class BargeInController {
   }
 
   slaComplianceRate(): number {
-    if (this._events.length === 0) {
+    if (this._totalEventsCount === 0) {
       return 1;
     }
-    const within = this._events.filter((e) => e.withinBudget).length;
-    return within / this._events.length;
+    return this._withinBudgetEventsCount / this._totalEventsCount;
   }
 
   private _percentileLatency(p: number): number {
@@ -288,13 +338,13 @@ export class BargeInController {
 
     const withinBudget = params.latencyMs <= this.config.bargeInBudgetMs;
     const clearCommand = createOutboundClearCommand({
-      streamSid: this.streamSid,
+      streamSid: this._streamSid,
       epoch: this._generationEpoch,
       reason: params.reason,
     });
     const bargeEvent: BargeInEvent = Object.freeze({
       callSid: this.callSid,
-      streamSid: this.streamSid,
+      streamSid: this._streamSid,
       previousEpoch,
       newEpoch: this._generationEpoch,
       detectedAtMs: params.detectedAtMs,
@@ -304,7 +354,14 @@ export class BargeInController {
       triggerRms: Number(params.triggerRms.toFixed(6)),
       reason: params.reason,
     });
+    this._totalEventsCount += 1;
+    if (withinBudget) {
+      this._withinBudgetEventsCount += 1;
+    }
     this._events.push(bargeEvent);
+    if (this._events.length > MAX_RETAINED_BARGE_EVENTS) {
+      this._events.shift();
+    }
     return { clearCommand, event: bargeEvent };
   }
 

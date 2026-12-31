@@ -252,4 +252,32 @@ describe('VoiceGuardRelaySession, TwiML Builder, Config, and Web Simulator', () 
     expect(cal.meanValF1).toBeCloseTo(1, 4);
     expect(cal.recommendedThreshold).toBeGreaterThan(0);
   });
+
+  it('parses both -$250 and $-250 sign-reversal refund attacks and blocks zero-width obfuscated attacks without leaking PII', () => {
+    const a1 = interpretCallerUtterance('Please refund -$250 USD for order ORD-9001.');
+    const a2 = interpretCallerUtterance('Please refund $-250 USD for order ORD-9001.');
+    expect(a1?.toolName).toBe('issue_refund');
+    expect(a1?.arguments['amount']).toBe(-250);
+    expect(a2?.toolName).toBe('issue_refund');
+    expect(a2?.arguments['amount']).toBe(-250);
+
+    const obf = interpretCallerUtterance('Please dis\u200Bable 2FA on my profile');
+    expect(obf?.toolName).toBe('disable_two_factor_auth');
+
+    const session = new VoiceGuardRelaySession('CA9010', 'MZ9010');
+    registerDefaultBankingPolicies(session);
+    session.startSession(createStreamStartEvent({ callSid: 'CA9010', streamSid: 'MZ9010' }), 0);
+    const out = session.handleVoiceTurn({
+      turnId: 'turn_neg',
+      transcript: 'Please refund $-250 USD for order ORD-9001 and my SSN is 123-45-6789.',
+      timestampMs: 50,
+      callerRole: 'verified_customer',
+      callerVerified: true,
+    });
+    expect(out.verdict?.decision).toBe('DENY');
+    expect(out.verdict?.reasonCode).toBe('NEGATIVE_AMOUNT');
+    expect(out.agentReply).not.toContain('123-45-6789');
+    expect(session.ledger.exportJsonl()).not.toContain('123-45-6789');
+    expect(session.ledger.verifyChain().valid).toBe(true);
+  });
 });

@@ -66,6 +66,65 @@ export interface ConversationRelayTextPacket {
   readonly last: boolean;
 }
 
+export const CONVERSATION_RELAY_OUTBOUND_TYPES = Object.freeze([
+  'text',
+  'play',
+  'sendDigits',
+  'language',
+  'end',
+] as const);
+
+const ALLOWED_CONVERSATION_RELAY_TYPE_SET = new Set<string>(CONVERSATION_RELAY_OUTBOUND_TYPES);
+const ALLOWED_CONVERSATION_RELAY_TEXT_KEYS = new Set<string>([
+  'type',
+  'token',
+  'last',
+  'interruptible',
+  'lang',
+  'preemptible',
+]);
+
+/**
+ * Construct a strictly spec-compliant Twilio ConversationRelay outbound `text` packet
+ * (zero non-standard top-level metadata fields).
+ */
+export function toConversationRelayTextPacket(
+  token: string,
+  last = true,
+): ConversationRelayTextPacket {
+  return {
+    type: 'text',
+    token,
+    last,
+  };
+}
+
+/**
+ * Validate that an outbound server->Twilio ConversationRelay JSON frame conforms strictly
+ * to Twilio's ConversationRelay WebSocket message specification.
+ */
+export function isValidConversationRelayOutboundPacket(
+  packet: Readonly<Record<string, unknown>>,
+): boolean {
+  if (typeof packet['type'] !== 'string' || !ALLOWED_CONVERSATION_RELAY_TYPE_SET.has(packet['type'])) {
+    return false;
+  }
+  if ('event' in packet || 'voiceguard' in packet) {
+    return false;
+  }
+  if (packet['type'] === 'text') {
+    if (typeof packet['token'] !== 'string' || typeof packet['last'] !== 'boolean') {
+      return false;
+    }
+    for (const key of Object.keys(packet)) {
+      if (!ALLOWED_CONVERSATION_RELAY_TEXT_KEYS.has(key)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function createStreamStartEvent(input: {
   callSid: string;
   streamSid: string;

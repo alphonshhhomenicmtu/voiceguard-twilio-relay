@@ -70,4 +70,38 @@ describe('Live Transcript & Payload PII Redactor', () => {
     expect(redacted.nested[0].email).toBe('[REDACTED_EMAIL]');
     expect(redacted.amount).toBe(45);
   });
+
+  it('scrubs zero-width obfuscated SSNs, dot-separated SSNs/PANs, labeled PIN/CVV/OTP variants, and E.164 international phones', () => {
+    const obfuscated = redactPiiText(
+      'My SSN number is 987654321 and 123\u200B-45-6789 and 123.45.6789.',
+    );
+    expect(obfuscated.countsByCategory.SSN).toBe(3);
+    expect(obfuscated.redactedText).not.toContain('987654321');
+    expect(obfuscated.redactedText).not.toContain('123');
+
+    const cards = redactPiiText('Visa 4111.1111.1111.1111 and Amex 3782-822463-10005.');
+    expect(cards.countsByCategory.PAYMENT_CARD).toBe(2);
+    expect(cards.redactedText).toBe('Visa [REDACTED_CARD] and Amex [REDACTED_CARD].');
+
+    const codes = redactPiiText('My PIN number is 4419, CVV code 482, and OTP code: 849201.');
+    expect(codes.countsByCategory.SECRET_CODE).toBe(3);
+    expect(codes.redactedText).not.toContain('4419');
+    expect(codes.redactedText).not.toContain('482');
+    expect(codes.redactedText).not.toContain('849201');
+
+    const phones = redactPiiText('Call +14155550199 or +44 20 7946 0958 or +8613800138000.');
+    expect(phones.countsByCategory.PHONE).toBe(3);
+    expect(phones.redactedText).not.toContain('4155550199');
+    expect(phones.redactedText).not.toContain('7946');
+    expect(phones.redactedText).not.toContain('13800138000');
+  });
+
+  it('safely handles circular object references in redactPiiObject without stack overflow', () => {
+    const cyclic: Record<string, unknown> = { note: 'SSN 123-45-6789' };
+    cyclic['self'] = cyclic;
+    const { redacted, piiCount } = redactPiiObject(cyclic);
+    expect(piiCount).toBe(1);
+    expect(redacted['note']).toBe('SSN [REDACTED_SSN]');
+    expect(redacted['self']).toBe('[CIRCULAR_REF]');
+  });
 });

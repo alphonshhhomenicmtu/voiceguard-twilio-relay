@@ -11,10 +11,18 @@ async function main(): Promise<void> {
   console.log(`[VoiceGuard Relay] ConversationRelay WebSocket:     ${info.wsBaseUrl}/ws/conversation-relay`);
   console.log(`[VoiceGuard Relay] Media Streams WebSocket:         ${info.wsBaseUrl}/ws/media-stream`);
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[VoiceGuard Relay] Received ${signal}, shutting down cleanly...`);
-    await handle.close();
-    process.exit(0);
+    try {
+      await handle.close();
+      process.exit(0);
+    } catch (err) {
+      console.error('[VoiceGuard Relay] Error during graceful shutdown:', err);
+      process.exit(1);
+    }
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));

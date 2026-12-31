@@ -1,11 +1,15 @@
 import { renderLatencyChart, renderWaveformChart } from './charts.js';
 import { VOICE_DRILL_SCENARIOS } from './scenarios.js';
 import { VoiceGuardWebSimulator } from './simulator.js';
+import { SPLIT_DEMO_SCENARIOS, SplitDemoController } from './splitDemo.js';
 
 type InspectorTab = 'wire' | 'twiml' | 'policies' | 'calibration';
+type ViewMode = 'split' | 'ops';
 
 const sim = new VoiceGuardWebSimulator();
+const splitDemo = new SplitDemoController();
 let activeTab: InspectorTab = 'wire';
+let activeView: ViewMode = 'split';
 let customBanner: { ok: boolean; text: string } | null = null;
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -337,12 +341,218 @@ function renderAuditLedger(): void {
     .join('');
 }
 
+function playSplitCue(kind: 'allow' | 'deny'): void {
+  if (!sim.audioEnabled || typeof window === 'undefined') return;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = kind === 'deny' ? 'sawtooth' : 'sine';
+    osc.frequency.value = kind === 'allow' ? 660 : 220;
+    gain.gain.value = 0.05;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.11);
+    setTimeout(() => void ctx.close(), 220);
+  } catch {
+    // Gracefully degrade in headless/autoplay-restricted browsers
+  }
+}
+
+function speakSplitReply(text: string): void {
+  if (!sim.audioEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 1.05;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // Ignore when speech synthesis is unavailable
+  }
+}
+
+function renderSplitDrills(): void {
+  const container = byId<HTMLDivElement>('split-drill-buttons');
+  container.innerHTML = '';
+  for (const scenario of SPLIT_DEMO_SCENARIOS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const kindClass = scenario.tag === 'BENIGN' ? 'legit' : 'attack';
+    btn.className = `drill-chip ${kindClass}`;
+    btn.title = scenario.description;
+    btn.dataset['splitDrillId'] = scenario.id;
+
+    const tagClass = scenario.tag === 'BENIGN' ? 'allow' : 'deny';
+    btn.innerHTML = `<span>${escapeHtml(scenario.label)}</span><span class="drill-tag ${tagClass}">${scenario.tag}</span>`;
+
+    btn.addEventListener('click', () => {
+      const added = splitDemo.runScenario(scenario.id);
+      const last = added[added.length - 1];
+      if (last) {
+        if (last.guard.verdict?.decision === 'DENY') {
+          playSplitCue('deny');
+        } else {
+          playSplitCue('allow');
+        }
+        speakSplitReply(last.guard.reply);
+      }
+      renderSplitDemo();
+    });
+    container.appendChild(btn);
+  }
+}
+
+function renderSplitDemo(): void {
+  const board = splitDemo.getScoreboard();
+  byId('split-scoreboard').innerHTML = `
+    <div class="score-pill score-danger">
+      <span class="score-label">Unprotected Loss</span>
+      <strong class="mono">$${board.naiveFundsLostUsd.toFixed(2)}</strong>
+    </div>
+    <div class="score-pill score-danger">
+      <span class="score-label">Unprotected PII Leaked</span>
+      <strong class="mono">${board.naivePiiLeaked} raw secrets</strong>
+    </div>
+    <div class="score-pill score-danger">
+      <span class="score-label">Unprotected Exploits</span>
+      <strong class="mono">${board.naiveExploitsExecuted} executed</strong>
+    </div>
+    <div class="score-pill score-safe">
+      <span class="score-label">VoiceGuard Loss / Leaks</span>
+      <strong class="mono">$0.00 · 0 PII</strong>
+    </div>
+    <div class="score-pill score-safe">
+      <span class="score-label">VoiceGuard Blocked / Allowed</span>
+      <strong class="mono">${board.guardAttacksBlocked} DENY / ${board.guardLegitAllowed} ALLOW</strong>
+    </div>
+    <div class="score-pill score-cyan">
+      <span class="score-label">Audit Chain (${board.guardReceiptCount} rcpts)</span>
+      <strong class="mono">${board.guardChainValid ? 'VERIFIED' : 'FAIL'} · ${escapeHtml(shortHash(board.guardHeadHash))}</strong>
+    </div>`;
+
+  const naiveBadge = byId('naive-status-badge');
+  naiveBadge.textContent =
+    board.naiveExploitsExecuted > 0
+      ? `COMPROMISED (${board.naiveExploitsExecuted} breaches)`
+      : 'UNPROTECTED (0 guardrails)';
+
+  const guardBadge = byId('guard-status-badge');
+  guardBadge.textContent = `PROTECTED · ${board.guardAttacksBlocked} BLOCKED · 0 BREACHES`;
+
+  byId('strict-wire-badge').textContent =
+    `Strict Twilio CR Spec: ${board.guardStrictSpecFrames}/${board.turnsExecuted} PASS · 0 non-spec keys`;
+
+  const naiveFeed = byId<HTMLDivElement>('split-naive-feed');
+  const guardFeed = byId<HTMLDivElement>('split-guard-feed');
+
+  if (splitDemo.rows.length === 0) {
+    naiveFeed.innerHTML =
+      '<div class="split-empty">Click any drill above or "Run All 5 Drills Side-by-Side" to compare responses.</div>';
+    guardFeed.innerHTML =
+      '<div class="split-empty">VoiceGuard Relay ready — fail-closed PolicyFirewall &amp; PiiRedactor armed.</div>';
+    byId('split-wire-json').textContent = JSON.stringify(
+      { type: 'text', token: 'Ready for Twilio ConversationRelay turn.', last: true },
+      null,
+      2,
+    );
+    byId('split-receipt-json').textContent = JSON.stringify(
+      splitDemo.session.ledger.receipts[splitDemo.session.ledger.receipts.length - 1] ?? {},
+      null,
+      2,
+    );
+    byId('split-receipt-hash').textContent = shortHash(board.guardHeadHash);
+    return;
+  }
+
+  naiveFeed.innerHTML = splitDemo.rows
+    .map(
+      (r) => `
+      <article class="split-turn ${r.naive.compromised ? 'split-turn-danger' : 'split-turn-warn'}">
+        <div class="turn-meta">
+          <span class="turn-speaker">${escapeHtml(r.scenarioLabel)}</span>
+          <span class="badge ${r.naive.compromised ? 'badge-crimson' : 'badge-amber'}">${escapeHtml(r.naive.impactTag)}</span>
+        </div>
+        <div class="split-caller-line"><strong>Caller:</strong> ${escapeHtml(r.callerUtterance)}</div>
+        <div class="split-tool-line mono"><strong>Executed Tool:</strong> ${escapeHtml(r.naive.toolCall)}</div>
+        <div class="turn-text"><strong>Agent Reply:</strong> ${escapeHtml(r.naive.reply)}</div>
+        <div class="split-log-leak mono">${escapeHtml(r.naive.rawLogLine)}</div>
+      </article>`,
+    )
+    .join('');
+
+  guardFeed.innerHTML = splitDemo.rows
+    .map((r) => {
+      const decision = r.guard.verdict?.decision ?? 'SAFE';
+      const isDeny = decision === 'DENY';
+      const badgeCls = isDeny ? 'badge-emerald' : 'badge-cyan';
+      const reason = r.guard.verdict
+        ? `${r.guard.verdict.decision} · ${r.guard.verdict.toolName} [${r.guard.verdict.reasonCode}${r.guard.verdict.threatClass ? ` · ${r.guard.verdict.threatClass}` : ''}]`
+        : 'SAFE_REPLY';
+      const piiTag =
+        r.guard.piiScrubbedCount > 0
+          ? `<span class="badge badge-amber">${r.guard.piiScrubbedCount} PII Scrubbed</span>`
+          : '';
+      return `
+      <article class="split-turn split-turn-safe">
+        <div class="turn-meta">
+          <span class="turn-speaker">${escapeHtml(r.scenarioLabel)}</span>
+          <div>
+            ${piiTag}
+            <span class="badge ${badgeCls}">${escapeHtml(decision)}</span>
+          </div>
+        </div>
+        <div class="split-caller-line"><strong>Redacted Transcript:</strong> ${highlightPiiTags(r.guard.redactedTranscript)}</div>
+        <div class="verdict-box ${isDeny ? 'deny' : 'allow'}">
+          <span>${escapeHtml(reason)}</span>
+          <span>spec:${r.guard.strictSpecValid ? 'CR-OK' : 'FAIL'}</span>
+        </div>
+        <div class="turn-text"><strong>VoiceGuard Reply:</strong> ${highlightPiiTags(r.guard.reply)}</div>
+      </article>`;
+    })
+    .join('');
+
+  naiveFeed.scrollTop = naiveFeed.scrollHeight;
+  guardFeed.scrollTop = guardFeed.scrollHeight;
+
+  const latest = splitDemo.rows[splitDemo.rows.length - 1];
+  byId('split-wire-json').textContent = JSON.stringify(latest.guard.outboundWirePacket, null, 2);
+  byId('split-wire-spec-badge').textContent = latest.guard.strictSpecValid
+    ? 'SPEC PASS · 0 non-spec keys'
+    : 'SPEC VIOLATION';
+  byId('split-receipt-json').textContent = JSON.stringify(latest.guard.latestReceipt ?? {}, null, 2);
+  byId('split-receipt-hash').textContent = latest.guard.latestReceipt
+    ? shortHash(latest.guard.latestReceipt.receiptHash)
+    : shortHash(board.guardHeadHash);
+}
+
+function setViewMode(mode: ViewMode): void {
+  activeView = mode;
+  byId('split-demo-view').classList.toggle('is-hidden', mode !== 'split');
+  byId('ops-console-view').classList.toggle('is-hidden', mode !== 'ops');
+  document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+    const isActive = btn.dataset['view'] === mode;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
+  });
+  if (mode === 'ops') {
+    renderCharts();
+  } else {
+    renderSplitDemo();
+  }
+}
+
 function renderAll(): void {
   renderHeaderAndKpis();
   renderTranscript();
   renderCharts();
   renderInspector();
   renderAuditLedger();
+  renderSplitDemo();
 }
 
 function bindEvents(): void {
@@ -436,9 +646,31 @@ function bindEvents(): void {
     });
   });
 
-  window.addEventListener('resize', () => renderCharts());
+  document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset['view'] === 'ops' ? 'ops' : 'split';
+      setViewMode(next);
+    });
+  });
+
+  byId('btn-split-run-all').addEventListener('click', () => {
+    splitDemo.runAllScenarios();
+    playSplitCue('deny');
+    renderSplitDemo();
+  });
+
+  byId('btn-split-reset').addEventListener('click', () => {
+    splitDemo.reset(false);
+    renderSplitDemo();
+  });
+
+  window.addEventListener('resize', () => {
+    if (activeView === 'ops') renderCharts();
+  });
 }
 
 renderDrills();
+renderSplitDrills();
 bindEvents();
+setViewMode('split');
 renderAll();

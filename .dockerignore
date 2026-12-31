@@ -16,5 +16,7 @@ tests/
 web/
 GEMINI_TASK_*
 DEVPOST_*
+JUDGE_REDTEAM*
+WAVE*
 *.mp4
 *.mov

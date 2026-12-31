@@ -8,4 +8,5 @@ export * from './policyExpr.js';
 export * from './firewall.js';
 export * from './auditLedger.js';
 export * from './calibration.js';
+export * from './llmAdapter.js';
 export * from './relaySession.js';

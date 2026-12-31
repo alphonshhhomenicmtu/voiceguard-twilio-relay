@@ -150,11 +150,23 @@ describe('SHA-256 Hash-Chained AuditLedger', () => {
       PUBLIC_PROTOCOL: 'wss',
       VERIFY_TWILIO_SIGNATURE: 'true',
       MAX_MONETARY_AMOUNT: '150',
+      MAX_SESSIONS: '250',
+      WS_HEARTBEAT_INTERVAL_MS: '15000',
+      VERIFIED_CALLER_NUMBERS: '+15550101234, +15550105678',
     });
     expect(cfg.port).toBe(9090);
     expect(cfg.publicHostname).toBe('relay.example.com');
     expect(cfg.publicProtocol).toBe('wss');
     expect(cfg.verifyTwilioSignature).toBe(true);
+    expect(cfg.maxSessions).toBe(250);
+    expect(cfg.wsHeartbeatIntervalMs).toBe(15000);
+    expect(cfg.verifiedCallerNumbers).toEqual(['+15550101234', '+15550105678']);
+    expect(cfg.defaultCallerVerified).toBe(false);
     expect(cfg.agentConfig.maxMonetaryAmount).toBe(150);
+
+    expect(() => loadServerEnv({ PORT: '-1' })).toThrow(/PORT/);
+    expect(() => loadServerEnv({ PORT: '70000' })).toThrow(/PORT/);
+    expect(() => loadServerEnv({ MAX_SESSIONS: '0' })).toThrow(/MAX_SESSIONS/);
+    expect(() => loadServerEnv({ WS_HEARTBEAT_INTERVAL_MS: '-5' })).toThrow(/WS_HEARTBEAT_INTERVAL_MS/);
   });
 });

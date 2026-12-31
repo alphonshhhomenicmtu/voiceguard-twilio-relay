@@ -9,3 +9,11 @@ coverage/
 .DS_Store
 .vite/
 tmp/
+
+# Local scratch & draft notes (never commit)
+DEVPOST_*.md
+*_PEER_REVIEW.md
+GEMINI_TASK_*.md
+GEMINI_WEB_*.md
+JUDGE_REDTEAM*.md
+WAVE*.md

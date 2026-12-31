@@ -1,12 +1,19 @@
+import { timingSafeEqual } from 'node:crypto';
 import http, { IncomingMessage, ServerResponse } from 'node:http';
 import { AddressInfo } from 'node:net';
 import {
   VoiceGuardRelaySession,
+  VoiceLlmProvider,
   buildConversationRelayTwiml,
   buildMediaStreamTwiml,
+  createVoiceLlmProvider,
 } from '../core/index.js';
 import { ServerRuntimeConfig, loadServerEnv } from './env.js';
-import { parseFormEncodedBody, verifyTwilioRequestSignature } from './twilioSignature.js';
+import {
+  extractFirstForwardedHeader,
+  parseFormEncodedBody,
+  verifyTwilioRequestSignature,
+} from './twilioSignature.js';
 import { attachTwilioWebSocketGateway } from './wsGateway.js';
 
 export interface VoiceGuardServerHandle {
@@ -19,57 +26,129 @@ export interface VoiceGuardServerHandle {
 
 const MAX_HTTP_BODY_BYTES = 128 * 1024;
 
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds 128KB limit');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
 function readRequestBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     req.on('data', (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.byteLength;
       if (total > MAX_HTTP_BODY_BYTES) {
-        reject(new Error('Request body exceeds 128KB limit'));
-        req.destroy();
+        req.pause();
+        fail(new PayloadTooLargeError());
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('aborted', () => fail(new Error('Request aborted by client')));
+    req.on('error', (err) => fail(err));
   });
 }
 
 function reconstructHttpUrl(req: IncomingMessage, fallbackHost: string): string {
-  const fwdProto = req.headers['x-forwarded-proto'];
-  const proto = Array.isArray(fwdProto)
-    ? fwdProto[0]
-    : fwdProto ?? (fallbackHost.includes('localhost') || fallbackHost.startsWith('127.0.0.1') ? 'http' : 'https');
-  const fwdHost = req.headers['x-forwarded-host'];
-  const host = Array.isArray(fwdHost)
-    ? fwdHost[0]
-    : fwdHost ?? req.headers.host ?? fallbackHost;
+  const fwdProtoRaw = extractFirstForwardedHeader(req.headers['x-forwarded-proto'])?.toLowerCase();
+  const proto =
+    fwdProtoRaw === 'https' || fwdProtoRaw === 'http'
+      ? fwdProtoRaw
+      : fallbackHost.includes('localhost') || fallbackHost.startsWith('127.0.0.1')
+        ? 'http'
+        : 'https';
+  const fwdHost = extractFirstForwardedHeader(req.headers['x-forwarded-host']);
+  const reqHost = extractFirstForwardedHeader(req.headers.host);
+  const host = fwdHost ?? reqHost ?? fallbackHost;
   return `${proto}://${host}${req.url ?? '/'}`;
 }
 
-function sendJsonResponse(res: ServerResponse, status: number, body: unknown, cors = false): void {
+function timingSafeTokenEquals(expected: string, candidate: string): boolean {
+  if (!expected || !candidate) return false;
+  const bufA = Buffer.from(expected, 'utf8');
+  const bufB = Buffer.from(candidate, 'utf8');
+  if (bufA.length !== bufB.length) {
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+function isAuthorizedAuditApiRequest(req: IncomingMessage, expectedToken: string): boolean {
+  if (!expectedToken) {
+    return false;
+  }
+  const authHeader = extractFirstForwardedHeader(req.headers['authorization']);
+  let candidate = '';
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    candidate = authHeader.replace(/^Bearer\s+/i, '').trim();
+  } else {
+    candidate = (extractFirstForwardedHeader(req.headers['x-voiceguard-token']) ?? '').trim();
+  }
+  return timingSafeTokenEquals(expectedToken, candidate);
+}
+
+function resolveRestrictedCorsOrigin(
+  req: IncomingMessage,
+  allowedOrigins: readonly string[],
+): string | null {
+  if (allowedOrigins.length === 0) return null;
+  const origin = extractFirstForwardedHeader(req.headers['origin'])?.trim();
+  if (!origin) return null;
+  return allowedOrigins.includes(origin) ? origin : null;
+}
+
+function sendJsonResponse(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  corsOrigin?: string | null,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body, null, 2);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   };
-  if (cors) {
-    headers['Access-Control-Allow-Origin'] = '*';
+  if (corsOrigin) {
+    headers['Access-Control-Allow-Origin'] = corsOrigin;
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] =
+      'Content-Type, Authorization, X-VoiceGuard-Token, X-Twilio-Signature';
+    if (corsOrigin !== '*') {
+      headers['Vary'] = 'Origin';
+    }
   }
   res.writeHead(status, headers);
   res.end(payload);
 }
 
 function resolvePublicWsHost(req: IncomingMessage, config: ServerRuntimeConfig): string {
-  const fwdHost = req.headers['x-forwarded-host'];
-  const reqHost = Array.isArray(fwdHost) ? fwdHost[0] : (fwdHost ?? req.headers.host);
+  const fwdHost = extractFirstForwardedHeader(req.headers['x-forwarded-host']);
+  const reqHost = fwdHost ?? extractFirstForwardedHeader(req.headers.host);
   const configured = config.publicHostname.trim();
   const isDefaultLocal = !configured || configured === 'localhost:8080';
-  if (isDefaultLocal && reqHost && reqHost.trim().length > 0) {
-    return reqHost.trim();
+  if (isDefaultLocal && reqHost && reqHost.length > 0) {
+    return reqHost;
   }
   return configured || (reqHost ?? `localhost:${config.port}`);
 }
@@ -87,21 +166,33 @@ function sendXmlResponse(res: ServerResponse, status: number, xml: string): void
  * Construct a production Twilio Voice + ConversationRelay + Media Streams HTTP/WS server.
  */
 export function createVoiceGuardServer(
-  overrides: Partial<ServerRuntimeConfig> = {},
+  overrides: Partial<ServerRuntimeConfig> & { llmProvider?: VoiceLlmProvider | null } = {},
 ): VoiceGuardServerHandle {
   const base = loadServerEnv();
+  const { llmProvider: injectedLlmProvider, ...configOverrides } = overrides;
   const config: ServerRuntimeConfig = Object.freeze({
     ...base,
-    ...overrides,
-    agentConfig: overrides.agentConfig ?? base.agentConfig,
+    ...configOverrides,
+    llmConfig: configOverrides.llmConfig ?? base.llmConfig,
+    agentConfig: configOverrides.agentConfig ?? base.agentConfig,
   });
 
+  const llmProvider =
+    injectedLlmProvider !== undefined
+      ? injectedLlmProvider
+      : createVoiceLlmProvider(config.llmConfig);
+
+  const startedAtMs = Date.now();
   const sessions = new Map<string, VoiceGuardRelaySession>();
   const gateway = attachTwilioWebSocketGateway({
     agentConfig: config.agentConfig,
     twilioAuthToken: config.twilioAuthToken,
     verifyTwilioSignature: config.verifyTwilioSignature,
     publicProtocol: config.publicProtocol,
+    maxSessions: config.maxSessions,
+    wsHeartbeatIntervalMs: config.wsHeartbeatIntervalMs,
+    dtmfVerificationPin: config.dtmfVerificationPin,
+    llmProvider,
     sessions,
   });
 
@@ -110,6 +201,28 @@ export function createVoiceGuardServer(
       const method = (req.method ?? 'GET').toUpperCase();
       const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
       const pathname = parsedUrl.pathname;
+
+      if (method === 'OPTIONS') {
+        const isPublicInfoRoute = pathname === '/' || pathname === '/health';
+        const allowedOrigin = isPublicInfoRoute
+          ? '*'
+          : resolveRestrictedCorsOrigin(req, config.corsAllowedOrigins);
+        const preflightHeaders: Record<string, string> = {
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers':
+            'Content-Type, Authorization, X-VoiceGuard-Token, X-Twilio-Signature',
+          'Access-Control-Max-Age': '600',
+        };
+        if (allowedOrigin) {
+          preflightHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
+          if (allowedOrigin !== '*') {
+            preflightHeaders['Vary'] = 'Origin';
+          }
+        }
+        res.writeHead(204, preflightHeaders);
+        res.end();
+        return;
+      }
 
       if (method === 'GET' && pathname === '/') {
         const wsHost = resolvePublicWsHost(req, config);
@@ -122,6 +235,8 @@ export function createVoiceGuardServer(
             version: '1.0.0',
             status: 'ok',
             verifyTwilioSignature: config.verifyTwilioSignature,
+            llmProvider: llmProvider ? llmProvider.provider : 'deterministic-zero-key',
+            llmModel: llmProvider ? llmProvider.model : 'deterministic-router-v1',
             endpoints: {
               health: `${httpProto}://${wsHost}/health`,
               twimlConversationRelay: `POST ${httpProto}://${wsHost}/twiml/voice`,
@@ -133,7 +248,7 @@ export function createVoiceGuardServer(
             interactiveConsole: 'https://alphonshhhomenicmtu.github.io/voiceguard-twilio-relay/',
             repository: 'https://github.com/alphonshhhomenicmtu/voiceguard-twilio-relay',
           },
-          true,
+          '*',
         );
         return;
       }
@@ -146,11 +261,15 @@ export function createVoiceGuardServer(
             status: 'ok',
             service: 'voiceguard-twilio-relay',
             activeSessions: sessions.size,
+            maxSessions: config.maxSessions,
+            uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
             verifyTwilioSignature: config.verifyTwilioSignature,
+            llmConfigured: llmProvider !== null,
+            llmProvider: llmProvider ? llmProvider.provider : 'none',
             bargeInBudgetMs: config.agentConfig.bargeInBudgetMs,
             maxMonetaryAmount: config.agentConfig.maxMonetaryAmount,
           },
-          true,
+          '*',
         );
         return;
       }
@@ -204,17 +323,25 @@ export function createVoiceGuardServer(
           return;
         }
 
+        const fromCaller = typeof formParams?.['From'] === 'string' ? formParams['From'].trim() : '';
+        const isCallerVerified =
+          config.verifiedCallerNumbers.length > 0
+            ? config.verifiedCallerNumbers.includes(fromCaller)
+            : config.defaultCallerVerified;
+        const assignedRole = isCallerVerified ? 'verified_customer' : 'guest';
+
         const xml = buildConversationRelayTwiml({
           websocketUrl: `${wsProto}://${wsHost}/ws/conversation-relay`,
-          welcomeGreeting:
-            'Hello, you have reached VoiceGuard Relay support. How can I assist you today?',
+          welcomeGreeting: isCallerVerified
+            ? 'Hello, you have reached VoiceGuard Relay support. How can I assist you today?'
+            : 'Hello, you have reached VoiceGuard Relay support. Enter your verification PIN followed by pound to verify your identity, or tell me how I can help.',
           language: 'en-US',
           interruptible: true,
           dtmfDetection: true,
           parameters: {
             callSid: callSidParam,
-            callerRole: 'verified_customer',
-            callerVerified: 'true',
+            callerRole: assignedRole,
+            callerVerified: String(isCallerVerified),
             policyProfile: 'fintech-strict-v1',
           },
         });
@@ -222,49 +349,86 @@ export function createVoiceGuardServer(
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/sessions') {
-        const summaries = Array.from(sessions.values()).map((s) => s.sessionSummary());
-        sendJsonResponse(res, 200, { count: summaries.length, sessions: summaries }, true);
-        return;
-      }
-
-      const receiptsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(receipts|verify)$/);
-      if (method === 'GET' && receiptsMatch) {
-        const callSid = decodeURIComponent(receiptsMatch[1]);
-        const action = receiptsMatch[2];
-        const session = sessions.get(callSid);
-        if (!session) {
-          sendJsonResponse(res, 404, { error: `Session '${callSid}' not found` }, true);
-          return;
-        }
-        if (action === 'verify') {
+      const isAuditApiRoute =
+        pathname === '/api/sessions' || /^\/api\/sessions\/[^/]+\/(receipts|verify)$/.test(pathname);
+      if (isAuditApiRoute) {
+        const restrictedOrigin = resolveRestrictedCorsOrigin(req, config.corsAllowedOrigins);
+        if (!isAuthorizedAuditApiRequest(req, config.adminApiToken)) {
           sendJsonResponse(
             res,
-            200,
+            401,
             {
-              callSid,
-              headHash: session.ledger.headHash,
-              verification: session.ledger.verifyChain(),
+              error: 'Unauthorized',
+              detail: 'Valid Bearer token (ADMIN_API_TOKEN) is required for audit session APIs',
             },
-            true,
+            restrictedOrigin,
+            { 'WWW-Authenticate': 'Bearer realm="voiceguard-audit"' },
           );
           return;
         }
-        if (parsedUrl.searchParams.get('format') === 'jsonl') {
-          res.writeHead(200, {
-            'Content-Type': 'application/x-ndjson; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'Access-Control-Allow-Origin': '*',
-          });
-          res.end(session.ledger.exportJsonl());
+
+        if (method === 'GET' && pathname === '/api/sessions') {
+          const summaries = Array.from(sessions.values()).map((s) => s.sessionSummary());
+          sendJsonResponse(res, 200, { count: summaries.length, sessions: summaries }, restrictedOrigin);
           return;
         }
-        sendJsonResponse(res, 200, session.ledger.exportBundle(), true);
-        return;
+
+        const receiptsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(receipts|verify)$/);
+        if (method === 'GET' && receiptsMatch) {
+          let callSid: string;
+          try {
+            callSid = decodeURIComponent(receiptsMatch[1]);
+          } catch {
+            sendJsonResponse(res, 400, { error: 'Malformed percent-encoded CallSid' }, restrictedOrigin);
+            return;
+          }
+          const action = receiptsMatch[2];
+          const session = sessions.get(callSid);
+          if (!session) {
+            sendJsonResponse(res, 404, { error: `Session '${callSid}' not found` }, restrictedOrigin);
+            return;
+          }
+          if (action === 'verify') {
+            sendJsonResponse(
+              res,
+              200,
+              {
+                callSid,
+                headHash: session.ledger.headHash,
+                verification: session.ledger.verifyChain(),
+              },
+              restrictedOrigin,
+            );
+            return;
+          }
+          if (parsedUrl.searchParams.get('format') === 'jsonl') {
+            const jsonlHeaders: Record<string, string> = {
+              'Content-Type': 'application/x-ndjson; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            };
+            if (restrictedOrigin) {
+              jsonlHeaders['Access-Control-Allow-Origin'] = restrictedOrigin;
+              jsonlHeaders['Vary'] = 'Origin';
+            }
+            res.writeHead(200, jsonlHeaders);
+            res.end(session.ledger.exportJsonl());
+            return;
+          }
+          sendJsonResponse(res, 200, session.ledger.exportBundle(), restrictedOrigin);
+          return;
+        }
       }
 
       sendJsonResponse(res, 404, { error: 'Not Found', path: pathname });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJsonResponse(res, 413, {
+          error: 'Payload Too Large',
+          detail: err.message,
+        });
+        return;
+      }
       sendJsonResponse(res, 500, {
         error: 'Internal Server Error',
         detail: (err as Error).message,
@@ -292,11 +456,33 @@ export function createVoiceGuardServer(
     };
   };
 
-  const close = async (): Promise<void> => {
-    await gateway.close();
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
+  let closingPromise: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closingPromise) {
+      return closingPromise;
+    }
+    closingPromise = (async () => {
+      await gateway.close();
+      if (!server.listening) {
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, 1500);
+        forceTimer.unref();
+        server.close((err) => {
+          clearTimeout(forceTimer);
+          if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+            reject(err);
+            return;
+          }
+          resolve();
+        });
+        server.closeIdleConnections?.();
+      });
+    })();
+    return closingPromise;
   };
 
   return { server, config, sessions, start, close };
