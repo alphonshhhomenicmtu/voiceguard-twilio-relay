@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>VoiceGuard Relay — Twilio ConversationRelay &amp; Media Streams Security Console</title>
+    <title>VoiceGuard Relay | Twilio ConversationRelay &amp; Media Streams Security Console</title>
     <meta
       name="description"
       content="Real-time low-latency Twilio ConversationRelay and Media Streams voice agent featuring a sub-500ms barge-in FSM, fail-closed tool-call policy firewall, live PII redaction, and SHA-256 call-audit receipts."
@@ -13,8 +13,8 @@
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f22f46'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='28'%3EVG%3C/text%3E%3C/svg%3E"
     />
-    <script type="module" crossorigin src="./assets/index-B_j6w66e.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DiCIMVnq.css">
+    <script type="module" crossorigin src="./assets/index-DPPYBOKh.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CUByV-on.css">
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -93,6 +93,106 @@
         </article>
       </section>
 
+      <nav class="mode-switcher" aria-label="Console View Mode">
+        <div class="mode-switcher-tabs" role="tablist">
+          <button
+            id="mode-split-btn"
+            class="mode-tab active"
+            type="button"
+            role="tab"
+            data-view="split"
+            aria-selected="true"
+          >
+            Split-Screen: Unprotected vs. VoiceGuard
+          </button>
+          <button
+            id="mode-ops-btn"
+            class="mode-tab"
+            type="button"
+            role="tab"
+            data-view="ops"
+            aria-selected="false"
+          >
+            Live Operations Console &amp; Mu-Law Telemetry
+          </button>
+        </div>
+        <span class="badge badge-emerald mono" id="strict-wire-badge">
+          Strict Twilio CR Spec: 0 non-spec keys
+        </span>
+      </nav>
+
+      <section id="split-demo-view" class="split-demo-section" aria-label="Split-Screen Unprotected Agent vs VoiceGuard Comparison">
+        <div class="split-toolbar">
+          <div>
+            <h2>Side-by-Side Judge Demo: Unprotected Voice Agent vs. VoiceGuard Relay</h2>
+            <p>
+              Run identical Twilio ConversationRelay attack turns against a naive LLM voice agent and VoiceGuard&rsquo;s fail-closed runtime.
+            </p>
+          </div>
+          <div class="split-toolbar-actions">
+            <button id="btn-split-run-all" class="btn btn-cyan" type="button">
+              Run All 5 Drills Side-by-Side
+            </button>
+            <button id="btn-split-reset" class="btn btn-ghost" type="button">
+              Reset Split Demo
+            </button>
+          </div>
+        </div>
+
+        <div class="drill-buttons" id="split-drill-buttons"></div>
+
+        <div class="split-scoreboard" id="split-scoreboard"></div>
+
+        <div class="split-columns">
+          <article class="panel split-pane split-pane-naive" aria-label="Unprotected Voice Agent">
+            <div class="panel-header">
+              <div>
+                <h3>Unprotected Voice Agent</h3>
+                <span class="panel-sub">Direct LLM tool calling &middot; No PolicyFirewall &middot; Raw plaintext logs</span>
+              </div>
+              <span class="badge badge-crimson" id="naive-status-badge">COMPROMISED</span>
+            </div>
+            <div class="split-feed" id="split-naive-feed"></div>
+          </article>
+
+          <article class="panel split-pane split-pane-guard" aria-label="VoiceGuard Relay Protected Agent">
+            <div class="panel-header">
+              <div>
+                <h3>VoiceGuard Relay (Protected)</h3>
+                <span class="panel-sub">PiiRedactor &rarr; PolicyFirewall (Default DENY) &rarr; Strict Twilio CR JSON &rarr; SHA-256 Ledger</span>
+              </div>
+              <span class="badge badge-emerald" id="guard-status-badge">PROTECTED · 0 BREACHES</span>
+            </div>
+            <div class="split-feed" id="split-guard-feed"></div>
+          </article>
+        </div>
+
+        <div class="split-proof-grid">
+          <article class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Latest Outbound Twilio ConversationRelay Wire Frame</h3>
+                <span class="panel-sub">Validated via <code>isValidConversationRelayOutboundPacket()</code> &mdash; strictly <code>{type, token, last}</code></span>
+              </div>
+              <span class="badge badge-emerald mono" id="split-wire-spec-badge">SPEC PASS · 0 non-spec keys</span>
+            </div>
+            <pre class="code-block split-code-box" id="split-wire-json">{}</pre>
+          </article>
+
+          <article class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Latest SHA-256 Hash-Chained Audit Receipt</h3>
+                <span class="panel-sub">Zero raw PII stored &middot; Tamper-evident canonical JSON chain</span>
+              </div>
+              <span class="badge badge-cyan mono" id="split-receipt-hash">GENESIS</span>
+            </div>
+            <pre class="code-block split-code-box" id="split-receipt-json">{}</pre>
+          </article>
+        </div>
+      </section>
+
+      <div id="ops-console-view" class="ops-console-wrap is-hidden">
       <section class="drill-bar" aria-label="One-Click Voice Scenarios and Adversarial Drills">
         <div class="drill-bar-header">
           <div>
@@ -115,7 +215,7 @@
             <div class="panel-header">
               <div>
                 <h3>Live Call Console</h3>
-                <span class="panel-sub mono" id="session-sids">CallSid: — · StreamSid: —</span>
+                <span class="panel-sub mono" id="session-sids">CallSid: -- · StreamSid: --</span>
               </div>
               <div class="session-switches">
                 <label class="inline-control">
@@ -227,10 +327,11 @@
           </section>
         </div>
       </main>
+      </div>
 
       <footer class="footer">
         <div>
-          <strong>VoiceGuard Relay</strong> — Zero-key interactive browser console backed by the shared
+          <strong>VoiceGuard Relay</strong>: Zero-key interactive browser console backed by the shared
           TypeScript Twilio ConversationRelay &amp; Media Streams runtime ·
           <a
             href="https://voiceguard-relay-831341854573.us-central1.run.app/health"
