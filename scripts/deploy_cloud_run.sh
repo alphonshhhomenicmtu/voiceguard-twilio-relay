@@ -8,22 +8,41 @@ set -euo pipefail
 #   TWILIO_AUTH_TOKEN   Twilio webhook signing secret
 #   ADMIN_API_TOKEN     Strong random Bearer token for /api/sessions* audit endpoints
 #
-# Optional env vars:
-#   SERVICE_NAME        Cloud Run service name (default: voiceguard-relay)
-#   REGION              GCP region (default: us-central1)
-#   GCP_PROJECT         Optional explicit GCP project ID
-#   GEMINI_API_KEY      Optional Gemini REST API key (omit for zero-key deterministic mode)
-#   OPENAI_API_KEY      Optional OpenAI-compatible API key
+# Optional env vars / flags:
+#   SERVICE_NAME            Cloud Run service name (default: voiceguard-relay)
+#   REGION                  GCP region (default: us-central1)
+#   GCP_PROJECT             Optional explicit GCP project ID
+#   MIN_INSTANCES           Scale-to-zero default is 0 ($0 idle). Set 1 or pass --min-instances=1 for live judging day only.
+#   MAX_INSTANCES           Default is 1 so in-memory SHA-256 session receipts stay single-instance consistent.
+#   GEMINI_API_KEY          Optional Gemini REST API key (omit for zero-key deterministic mode)
+#   OPENAI_API_KEY          Optional OpenAI-compatible API key
 #   VOICEGUARD_LLM_BASE_URL Optional custom OpenAI-compatible base URL
 #   VOICEGUARD_LLM_MODEL    Optional LLM model override (e.g. gemini-2.5-flash or gpt-4o-mini)
 
 MODE="dry-run"
+MIN_INSTANCES="${MIN_INSTANCES:-0}"
+MAX_INSTANCES="${MAX_INSTANCES:-1}"
+
 for arg in "$@"; do
   case "$arg" in
     --dry-run) MODE="dry-run" ;;
     --execute) MODE="execute" ;;
+    --min-instances=*)
+      MIN_INSTANCES="${arg#*=}"
+      if [[ ! "${MIN_INSTANCES}" =~ ^[0-9]+$ ]]; then
+        echo "Invalid --min-instances value: ${MIN_INSTANCES}" >&2
+        exit 2
+      fi
+      ;;
+    --max-instances=*)
+      MAX_INSTANCES="${arg#*=}"
+      if [[ ! "${MAX_INSTANCES}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid --max-instances value: ${MAX_INSTANCES}" >&2
+        exit 2
+      fi
+      ;;
     -h|--help)
-      echo "Usage: $0 [--dry-run | --execute]"
+      echo "Usage: $0 [--dry-run | --execute] [--min-instances=0|1] [--max-instances=1]"
       exit 0
       ;;
     *)
@@ -67,7 +86,7 @@ if [[ "$MODE" == "dry-run" ]]; then
   echo "[DRY-RUN] Would run pre-deploy build & test checks:"
   echo "  npm run typecheck && npm test && npm run build:server && npm run build"
   echo "[DRY-RUN] Would deploy Cloud Run service '${SERVICE_NAME}' in '${REGION}':"
-  echo "  gcloud run deploy ${SERVICE_NAME} --source=. --region=${REGION} --allow-unauthenticated --min-instances=0 --max-instances=2 --timeout=3600 --set-env-vars=\"${SAFE_ENV_STR}\""
+  echo "  gcloud run deploy ${SERVICE_NAME} --source=. --region=${REGION} --allow-unauthenticated --min-instances=${MIN_INSTANCES} --max-instances=${MAX_INSTANCES} --timeout=3600 --set-env-vars=\"${SAFE_ENV_STR}\""
   echo "[DRY-RUN] Would smoke-verify deployed URL:"
   echo "  GET  <URL>/health             -> HTTP 200"
   echo "  POST <URL>/twiml/voice        -> HTTP 403 (unsigned request rejected)"
@@ -100,8 +119,8 @@ GCLOUD_ARGS=(
   --source=.
   --region="${REGION}"
   --allow-unauthenticated
-  --min-instances=0
-  --max-instances=2
+  --min-instances="${MIN_INSTANCES}"
+  --max-instances="${MAX_INSTANCES}"
   --timeout=3600
   --set-env-vars="${ENV_STR}"
 )

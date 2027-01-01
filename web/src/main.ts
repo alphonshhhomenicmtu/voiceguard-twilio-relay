@@ -255,12 +255,12 @@ function renderInspector(): void {
     return;
   }
 
-  // VAD GroupKFold calibration tab
+  // Offline synthetic VAD threshold sweep tab
   const report = sim.calibrationReport ?? sim.runVadCalibration();
   body.innerHTML = `
     <div class="wire-frame-card">
       <div class="wire-frame-head">
-        <span class="badge badge-emerald">Zero-Leakage GroupKFold (${report.nSplits} Disjoint Call Groups)</span>
+        <span class="badge badge-emerald">Offline Synthetic VAD Sweep (${report.nSplits} Disjoint Call Groups)</span>
         <span class="mono" style="color:var(--cyan)">Recommended VAD: ${report.recommendedThreshold.toFixed(4)}</span>
       </div>
       <div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">
