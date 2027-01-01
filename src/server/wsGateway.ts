@@ -366,6 +366,7 @@ export function attachTwilioWebSocketGateway(options: GatewayOptions): {
             return;
           }
 
+          const epochAtDispatch = session.bargeIn.generationEpoch;
           void session
             .handleVoiceTurnAsync({
               turnId,
@@ -390,13 +391,16 @@ export function attachTwilioWebSocketGateway(options: GatewayOptions): {
                 'RELAY_LLM_ERROR',
                 err instanceof Error ? err.message : 'Unexpected async LLM error',
               );
-              sendJson(
-                ws,
-                toConversationRelayTextPacket(
-                  'Unable to process that request safely. Please try again.',
-                  true,
-                ) as unknown as Record<string, unknown>,
-              );
+              // Fence stale pre-barge-in errors so they never speak over a caller's new turn.
+              if (session.bargeIn.generationEpoch === epochAtDispatch) {
+                sendJson(
+                  ws,
+                  toConversationRelayTextPacket(
+                    'Unable to process that request safely. Please try again.',
+                    true,
+                  ) as unknown as Record<string, unknown>,
+                );
+              }
             });
           return;
         }

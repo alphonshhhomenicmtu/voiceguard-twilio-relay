@@ -90,16 +90,33 @@ function timingSafeTokenEquals(expected: string, candidate: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function readSingleExactHeader(header: string | string[] | undefined): string | null {
+  if (header === undefined) return null;
+  if (Array.isArray(header)) {
+    if (header.length !== 1) return null;
+    return typeof header[0] === 'string' ? header[0].trim() : null;
+  }
+  return typeof header === 'string' ? header.trim() : null;
+}
+
 function isAuthorizedAuditApiRequest(req: IncomingMessage, expectedToken: string): boolean {
   if (!expectedToken) {
     return false;
   }
-  const authHeader = extractFirstForwardedHeader(req.headers['authorization']);
+  const rawAuthHeader = req.headers['authorization'];
+  const rawTokenHeader = req.headers['x-voiceguard-token'];
+  if (Array.isArray(rawAuthHeader) && rawAuthHeader.length > 1) {
+    return false;
+  }
+  if (Array.isArray(rawTokenHeader) && rawTokenHeader.length > 1) {
+    return false;
+  }
+  const authHeader = readSingleExactHeader(rawAuthHeader);
   let candidate = '';
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     candidate = authHeader.replace(/^Bearer\s+/i, '').trim();
   } else {
-    candidate = (extractFirstForwardedHeader(req.headers['x-voiceguard-token']) ?? '').trim();
+    candidate = readSingleExactHeader(rawTokenHeader) ?? '';
   }
   return timingSafeTokenEquals(expectedToken, candidate);
 }
@@ -199,7 +216,13 @@ export function createVoiceGuardServer(
   const server = http.createServer(async (req, res) => {
     try {
       const method = (req.method ?? 'GET').toUpperCase();
-      const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        sendJsonResponse(res, 400, { error: 'Malformed request URL' });
+        return;
+      }
       const pathname = parsedUrl.pathname;
 
       if (method === 'OPTIONS') {

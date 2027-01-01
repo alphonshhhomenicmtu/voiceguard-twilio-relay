@@ -192,7 +192,11 @@ export function verifyTwilioRequestSignature(
   }
 
   const cleanSig = header.trim();
-  const bodyShaParam = parsedUrl.searchParams.get('bodySHA256');
+  const bodyShaParams = parsedUrl.searchParams.getAll('bodySHA256');
+  if (bodyShaParams.length > 1) {
+    return { valid: false, reason: 'DUPLICATE_BODY_SHA256_PARAM' };
+  }
+  const bodyShaParam = bodyShaParams.length === 1 ? bodyShaParams[0] : null;
   const isFormUrlEncoded =
     input.contentType?.toLowerCase().includes('application/x-www-form-urlencoded') ??
     (input.formParams !== undefined && bodyShaParam === null);

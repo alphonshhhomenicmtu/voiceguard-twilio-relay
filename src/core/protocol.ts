@@ -259,12 +259,17 @@ export function createOutboundTTSChunk(input: OutboundTTSChunk): OutboundTTSChun
 }
 
 export function escapeXmlAttr(value: string): string {
-  return value
+  // Strip XML 1.0 illegal control characters & non-characters so Twilio never rejects TwiML (Error 12100).
+  const sanitized = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
+  return sanitized
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#xD;')
+    .replace(/\n/g, '&#xA;')
+    .replace(/\t/g, '&#x9;');
 }
 
 export interface ConversationRelayTwimlOptions {
